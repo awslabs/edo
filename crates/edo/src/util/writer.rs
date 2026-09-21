@@ -1,4 +1,4 @@
-use crate::storage::{Compression, Digest};
+use crate::storage::{Algorithm, Compression, Digest};
 use async_compression::tokio::write::{
     BzDecoder, BzEncoder, GzipDecoder, GzipEncoder, Lz4Decoder, Lz4Encoder, LzmaDecoder,
     LzmaEncoder, XzDecoder, XzEncoder, ZstdDecoder, ZstdEncoder,
@@ -9,23 +9,23 @@ use std::sync::Arc;
 use std::task::Poll;
 use tokio::io::AsyncWrite;
 
-/// An async writer wrapper that computes a SHA256 hash of all bytes written.
+/// An async writer wrapper that computes a content [`Digest`] of all bytes
+/// written (SHA256 unless overridden with [`Writer::set_algorithm`]).
 ///
 /// Implements [`AsyncWrite`]. After writing is complete call [`Writer::finish`]
-/// to obtain the hex-encoded content digest.
+/// to obtain the content digest.
 #[derive(Clone)]
 pub struct Writer {
     inner: Arc<Mutex<Inner>>,
 }
 
 impl Writer {
-    /// Wrap an async writer with a target name and start a fresh SHA256 hash.
+    /// Wrap an async writer with a target name and start a fresh hash.
     pub fn new(target: String, writer: impl AsyncWrite + Send + Sync + 'static) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 writer: Box::pin(writer),
                 hash: Digest::builder(),
-                digest: None,
                 size: 0,
                 target,
             })),
@@ -50,7 +50,6 @@ impl Writer {
                     Compression::None => Box::pin(writer),
                 },
                 hash: Digest::builder(),
-                digest: None,
                 size: 0,
                 target,
             })),
@@ -75,7 +74,6 @@ impl Writer {
                     Compression::None => Box::pin(writer),
                 },
                 hash: Digest::builder(),
-                digest: None,
                 size: 0,
                 target,
             })),
@@ -87,9 +85,9 @@ impl Writer {
         self.inner.lock().size
     }
 
-    /// Override the computed digest with a predetermined value.
-    pub fn set_digest(&self, digest: &str) {
-        self.inner.lock().digest = Some(digest.to_string());
+    /// Override the hashing algorithm
+    pub fn set_algorithm(&self, algorithm: &Algorithm) {
+        self.inner.lock().hash = Digest::with_algorithm(algorithm);
     }
 
     /// Return the target name supplied at construction time.
@@ -97,10 +95,7 @@ impl Writer {
         self.inner.lock().target.clone()
     }
 
-    /// Finalize the hash and return the hex-encoded SHA256 digest.
-    ///
-    /// If a digest was set manually via [`Writer::set_digest`], that value is
-    /// returned instead.
+    /// Finalize the hash and return the [`Digest`] of all bytes written.
     pub async fn finish(&self) -> Digest {
         let lock = self.inner.lock();
         lock.hash.build()
@@ -110,7 +105,6 @@ impl Writer {
 struct Inner {
     writer: Pin<Box<dyn AsyncWrite + Send + Sync>>,
     hash: crate::storage::DigestBuilder,
-    digest: Option<String>,
     size: usize,
     target: String,
 }

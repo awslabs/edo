@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::task::Poll;
 use tokio::io::{AsyncRead, BufReader};
 
-use crate::storage::{Compression, Digest, DigestBuilder};
+use crate::storage::{Algorithm, Compression, Digest, DigestBuilder};
 
-/// An async reader wrapper that computes a SHA256 hash of all bytes read.
+/// An async reader wrapper that computes a content [`Digest`] of all bytes
+/// read (SHA256 unless overridden with [`Reader::set_algorithm`]).
 ///
 /// Implements [`AsyncRead`]. Use [`Reader::finish`] after all data has been
-/// consumed to obtain the hex-encoded digest.
+/// consumed to obtain the content digest.
 ///
 /// Use [`crate::util::SyncReader`] for synchronous reads.
 #[derive(Clone)]
@@ -22,7 +23,7 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// Wrap an async reader, starting a fresh SHA256 hash.
+    /// Wrap an async reader, starting a fresh hash.
     pub fn new(reader: impl AsyncRead + Send + 'static) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -79,7 +80,12 @@ impl Reader {
         }
     }
 
-    /// Finalize the hash and return the hex-encoded SHA256 digest of all bytes read so far.
+    /// Override the hashing algorithm
+    pub fn set_algorithm(&self, algorithm: &Algorithm) {
+        self.inner.lock().hash = Digest::with_algorithm(algorithm);
+    }
+
+    /// Finalize the hash and return the [`Digest`] of all bytes read so far.
     pub fn finish(&self) -> Digest {
         let lock = self.inner.lock();
         lock.hash.build()

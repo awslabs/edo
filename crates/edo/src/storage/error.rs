@@ -50,6 +50,12 @@ pub enum StorageError {
     /// A semver version string could not be parsed.
     #[snafu(display("invalid semantic version: {source}"))]
     Semver { source: semver::Error },
+    /// A copied layer hashed to a different digest than its manifest records.
+    #[snafu(display("layer digest mismatch: expected {expected}, got {actual}"))]
+    DigestMismatch {
+        expected: super::Digest,
+        actual: super::Digest,
+    },
     /// No algorithm defined in the digest
     #[snafu(display("digest references require its hash algorithm as a prefix: algorithm:hash"))]
     DigestNoAlgorithm,

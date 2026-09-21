@@ -179,16 +179,7 @@ impl Inner {
             let layer = layer.clone();
             let digest = layer.digest().clone();
             handles.push(tokio::spawn(async move {
-                let layer = layer.clone();
-                let mut reader = backend.read(&layer).await?;
-                let mut writer = local.start_layer().await?;
-                tokio::io::copy(&mut reader, &mut writer).await.context(error::IoSnafu)?;
-                local.finish_layer(
-                    &writer, &LayerOptions::builder()
-                        .media_type(layer.media_type().clone())
-                        .maybe_platform(layer.platform().clone())
-                        .build()).await?;
-                Ok(())
+                copy_layer(&backend, &local, &layer).await
             }.instrument(info_span!("cache-download", subsystem = "storage", op = "download", id = %artifact.config().id(), digest = %digest))));
         }
         wait(handles).await?;
@@ -205,16 +196,7 @@ impl Inner {
             let layer = layer.clone();
             let digest = layer.digest().clone();
             handles.push(tokio::spawn(async move {
-                let layer = layer.clone();
-                let mut reader = local.read(&layer).await?;
-                let mut writer = backend.start_layer().await?;
-                tokio::io::copy(&mut reader, &mut writer).await.context(error::IoSnafu)?;
-                backend.finish_layer(&writer, &LayerOptions::builder()
-                    .media_type(layer.media_type().clone())
-                    .maybe_platform(layer.platform().clone())
-                    .build()
-                ).await?;
-                Ok(())
+                copy_layer(&local, &backend, &layer).await
             }.instrument(info_span!("cache-upload", subsystem = "storage", op = "upload", id = %artifact.config().id(), digest = %digest))));
         }
         wait(handles).await?;
@@ -478,6 +460,34 @@ impl Storage {
     }
 }
 
+/// Copies `layer` between backends, hashing with the layer's own algorithm so
+/// the blob lands where the manifest points, and verifies the result.
+async fn copy_layer(from: &Backend, to: &Backend, layer: &Layer) -> StorageResult<()> {
+    let mut reader = from.read(layer).await?;
+    let mut writer = to.start_layer().await?;
+    writer.set_algorithm(layer.digest().algorithm());
+    tokio::io::copy(&mut reader, &mut writer)
+        .await
+        .context(error::IoSnafu)?;
+    let copied = to
+        .finish_layer(
+            &writer,
+            &LayerOptions::builder()
+                .media_type(layer.media_type().clone())
+                .maybe_platform(layer.platform().clone())
+                .build(),
+        )
+        .await?;
+    snafu::ensure!(
+        copied.digest() == layer.digest(),
+        error::DigestMismatchSnafu {
+            expected: layer.digest().clone(),
+            actual: copied.digest().clone(),
+        }
+    );
+    Ok(())
+}
+
 async fn wait<I, R>(handles: I) -> StorageResult<Vec<R>>
 where
     R: Clone,
@@ -497,5 +507,130 @@ where
         error::ChildSnafu { children: failures }.fail()
     } else {
         Ok(success)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{Addr, Config as EdoConfig, Element, FromElementNoContext};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PAYLOAD: &[u8] = b"layer payload";
+
+    async fn backend(root: &Path) -> Backend {
+        let mut config = BTreeMap::new();
+        config.insert(
+            "path".to_string(),
+            serde_json::Value::String(root.to_string_lossy().to_string()),
+        );
+        let element = Element::builder()
+            .addr(Addr::parse("//edo-test-cache").unwrap())
+            .kind("local")
+            .config(config)
+            .build();
+        let config = EdoConfig::load::<&Path>(None).await.unwrap();
+        Backend::new(LocalBackend::new(&element, &config).await.unwrap())
+    }
+
+    /// Saves a single-layer artifact hashed with `algorithm` into `backend`.
+    async fn seed(backend: &Backend, algorithm: &Algorithm) -> Artifact {
+        let mut writer = backend.start_layer().await.unwrap();
+        writer.set_algorithm(algorithm);
+        writer.write_all(PAYLOAD).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let layer = backend
+            .finish_layer(
+                &writer,
+                &LayerOptions::builder()
+                    .media_type(MediaType::File(Compression::None))
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(layer.digest().algorithm(), algorithm);
+        let id = Id::builder()
+            .name("thing")
+            .digest(layer.digest().clone())
+            .build();
+        let artifact = Artifact::builder()
+            .media_type(MediaType::Manifest)
+            .config(Config::builder().id(id).build())
+            .layers(vec![layer])
+            .build();
+        backend.save(&artifact).await.unwrap();
+        artifact
+    }
+
+    async fn read_all(backend: &Backend, layer: &Layer) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut reader = backend.read(layer).await.unwrap();
+        reader.read_to_end(&mut buf).await.unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn download_keeps_layer_digest_algorithm() {
+        for algorithm in [Algorithm::Sha256, Algorithm::Sha512, Algorithm::Blake3] {
+            let (local_dir, remote_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let local = backend(local_dir.path()).await;
+            let remote = backend(remote_dir.path()).await;
+            let storage = Storage::init(&local).await.unwrap();
+            storage.add_source_cache("remote", &remote).await;
+            let artifact = seed(&remote, &algorithm).await;
+
+            let fetched = storage
+                .fetch_source(artifact.config().id())
+                .await
+                .unwrap()
+                .expect("artifact in source cache");
+            let layer = &fetched.layers()[0];
+            assert_eq!(read_all(&local, layer).await, PAYLOAD, "{algorithm}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_keeps_layer_digest_algorithm() {
+        for algorithm in [Algorithm::Sha256, Algorithm::Sha512, Algorithm::Blake3] {
+            let (local_dir, remote_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let local = backend(local_dir.path()).await;
+            let remote = backend(remote_dir.path()).await;
+            let storage = Storage::init(&local).await.unwrap();
+            storage.set_build(&remote).await;
+            let artifact = seed(&local, &algorithm).await;
+
+            storage.upload_build(artifact.config().id()).await.unwrap();
+            let layer = &artifact.layers()[0];
+            assert_eq!(read_all(&remote, layer).await, PAYLOAD, "{algorithm}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_rejects_corrupted_layer() {
+        let (local_dir, remote_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let local = backend(local_dir.path()).await;
+        let remote = backend(remote_dir.path()).await;
+        let storage = Storage::init(&local).await.unwrap();
+        storage.add_source_cache("remote", &remote).await;
+        let artifact = seed(&remote, &Algorithm::Blake3).await;
+        let id = artifact.config().id();
+        let blob = remote_dir
+            .path()
+            .join("blobs")
+            .join(artifact.layers()[0].digest().as_path());
+        std::fs::write(&blob, b"tampered").unwrap();
+
+        let err = storage.fetch_source(id).await.unwrap_err();
+        let StorageError::Child { children } = &err else {
+            panic!("unexpected error: {err}");
+        };
+        assert!(
+            matches!(children.as_slice(), [StorageError::DigestMismatch { .. }]),
+            "unexpected error: {err}"
+        );
+        assert!(!storage.has_local(id).await.unwrap());
     }
 }
