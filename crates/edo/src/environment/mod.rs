@@ -329,4 +329,88 @@ mod tests {
         assert_eq!(sanitize_path_hint(Path::new(".")), Some(PathBuf::new()));
         assert_eq!(sanitize_path_hint(Path::new("")), Some(PathBuf::new()));
     }
+
+    /// A file layer without a path hint is staged as `<hex>`, the same name
+    /// `edo checkout` gives it.
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn stage_names_unhinted_file_by_hex_digest() {
+        use crate::context::logmgr::test_support::shared_log_manager;
+        use crate::context::{Addr, Config, Element, FromElementNoContext};
+        use crate::storage::{
+            Artifact, Backend, Config as ArtifactConfig, LayerOptions, LocalBackend,
+        };
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = BTreeMap::new();
+        config.insert(
+            "path".to_string(),
+            serde_json::Value::String(dir.path().to_string_lossy().to_string()),
+        );
+        let element = Element::builder()
+            .addr(Addr::parse("//edo-test-cache").unwrap())
+            .kind("local")
+            .config(config)
+            .build();
+        let local = LocalBackend::new(&element, &Config::default())
+            .await
+            .unwrap();
+        let storage = Storage::init(&Backend::new(local)).await.unwrap();
+
+        let mut writer = storage.safe_start_layer().await.unwrap();
+        writer.write_all(b"payload").await.unwrap();
+        writer.shutdown().await.unwrap();
+        let layer = storage
+            .safe_finish_layer(
+                &writer,
+                &LayerOptions::builder()
+                    .media_type(MediaType::File(Compression::None))
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let id = Id::builder()
+            .name("thing")
+            .digest(layer.digest().clone())
+            .build();
+        let expected = Path::new("/stage").join(layer.digest().hex());
+        let artifact = Artifact::builder()
+            .media_type(MediaType::Manifest)
+            .config(ArtifactConfig::builder().id(id.clone()).build())
+            .layers(vec![layer])
+            .build();
+        storage.safe_save(&artifact).await.unwrap();
+
+        let handle = Handle::new(
+            shared_log_manager().await,
+            Config::default(),
+            storage,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sink = written.clone();
+        let mut mock = MockEnvironmentImpl::new();
+        mock.expect_write_stream().returning(move |path, _| {
+            sink.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        });
+        Environment::new(mock)
+            .stage(
+                &handle,
+                ArtifactStageOptions::builder()
+                    .id(id)
+                    .path("/stage")
+                    .build(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(*written.lock().unwrap(), vec![expected]);
+    }
 }
