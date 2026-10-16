@@ -12,7 +12,6 @@ async-compression = { workspace = true }
 clap              = { workspace = true }
 edo               = { path = "../edo" }
 edo-core          = { path = "../core" }
-mockall           = { workspace = true }
 snafu             = { workspace = true }
 tokio             = { workspace = true }
 tokio-util        = { workspace = true }
