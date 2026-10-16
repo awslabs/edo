@@ -35,6 +35,30 @@ fn script_reads_staged_files_from_working_directory() {
 }
 
 #[test]
+fn privileged_script_runs_and_produces_output() {
+    let fx = copy_fixture("hello_script");
+    let path = fx.path.join("hello_script/edo.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        original.replace(
+            "interpreter = \"sh\"",
+            "interpreter = \"sh\"\nprivileged  = true",
+        ),
+    )
+    .unwrap();
+    fx.edo(&["run", "//hello_script/build"]).success();
+    let out = fx.dir.path().join("out");
+    fx.edo(&["checkout", "//hello_script/build", out.to_str().unwrap()])
+        .success();
+    assert!(
+        std::fs::read_to_string(out.join("hello.txt"))
+            .unwrap()
+            .contains("script-produced hello")
+    );
+}
+
+#[test]
 fn relative_environment_and_dependencies_resolve_in_nested_project() {
     let fx = copy_fixture("hello_script");
     std::fs::write(

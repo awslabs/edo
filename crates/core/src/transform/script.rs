@@ -27,6 +27,11 @@ pub struct ScriptOptions {
     #[serde(default = "default_interpreter")]
     interpreter: String,
     artifact: Option<PathBuf>,
+    /// Run the script through [`Vfs::command_privileged`] (as root in
+    /// container environments that map unprivileged commands to the host
+    /// user).
+    #[serde(default)]
+    privileged: bool,
 }
 
 fn default_interpreter() -> String {
@@ -104,6 +109,9 @@ impl TransformImpl for ScriptTransform {
         }
         let script = self.options.commands.join("\n");
         hash.update(script.as_bytes());
+        if self.options.privileged {
+            hash.update(b"privileged");
+        }
         let id = Id::builder()
             .name(self.addr.to_id())
             .digest(hash.build())
@@ -247,13 +255,16 @@ impl TransformImpl for ScriptTransform {
                 .await?;
             // Run the script via the configured interpreter so the script
             // path resolves regardless of whether `.` is in PATH.
-            build_root
-                .command(
-                    "script",
-                    &self.options.interpreter,
-                    &[AsRef::<str>::as_ref(&script)],
-                )
-                .await?;
+            let script_args = [AsRef::<str>::as_ref(&script)];
+            if self.options.privileged {
+                build_root
+                    .command_privileged("script", &self.options.interpreter, &script_args)
+                    .await?;
+            } else {
+                build_root
+                    .command("script", &self.options.interpreter, &script_args)
+                    .await?;
+            }
 
             // The result of a script transform is everything put in the install-root
             let mut artifact = Artifact::builder()

@@ -321,6 +321,13 @@ Source: `crates/core/src/environment/container.rs`.
   `network` defaults to `false`, and an explicit `false` overrides `true`.
   Changing the runtime discards an inherited executable for a different runtime.
   Unknown fields and invalid types are rejected.
+- **Host user mapping** (`[container] map_host_user`): when unset, it is
+  enabled automatically for rootful runtimes. Unprivileged commands in
+  `user = "root"` environments then run as the host `uid:gid` (with
+  `HOME=/root`) so files written to the bind-mounted workspace are not
+  root-owned on the host; only `execute_privileged` runs as root (script
+  transforms opt in with `privileged = true`). Set `map_host_user = false`
+  to run every command as root, as earlier versions did.
 - **Construction** (`FromElement`): reads `user` (default `"root"`) and a
   required `source = [...]` list whose first entry is added to the context as
   a regular `Source` — this is the base image. The farm stores the
