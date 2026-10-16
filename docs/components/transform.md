@@ -291,6 +291,7 @@ Dispatched by `CorePlugin::supports` in `crates/plugins/edo-core-plugin/src/lib.
 - `depends` (list of `Addr`s) — upstream transforms; their artifacts are unpacked into `build-root` during `stage`.
 - `source` / `sources` — `[source.*]` entries staged into `build-root`.
 - `artifact` (optional path) — subdirectory of `install-root` to capture as the output layer (defaults to the whole `install-root`).
+- `privileged` (bool, default `false`) — run the script via `Vfs::command_privileged` / `Environment::execute_privileged`. Container environments with `user = "root"` on rootful runtimes run ordinary commands as the host `uid:gid` (see `map_host_user` in `environment.md`); set `privileged = true` for scripts that need real root (e.g. `dnf install`, `make install PREFIX=/usr`). Setting it changes the transform's `Id`.
 - `arch` (optional, or via CLI `--arg arch=VALUE`) — forwarded into the artifact `Id` and into the `arch` template variable. The CLI value takes precedence over the element field for both script and compose transforms.
 
 Scripts execute with `build-root` as their working directory. Relative
