@@ -38,7 +38,7 @@ use async_recursion::async_recursion;
 use bimap::BiHashMap;
 use daggy::{Dag, NodeIndex, Walker, petgraph::visit::IntoNodeReferences};
 use futures::future::try_join_all;
-use snafu::{IntoError, OptionExt, ResultExt};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Index,
@@ -48,7 +48,7 @@ use std::{
 };
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -572,324 +572,107 @@ impl Graph {
     ///    Their children's indegrees decrement, potentially exposing more
     ///    cache hits to promote, and so on. Non-hit indegree-0 nodes go
     ///    onto the `ready` queue.
-    /// 4. **Spawn workers.** Fixed-size pool of `batch_size` tasks pulling
-    ///    from a shared `work_rx` channel and reporting back through
-    ///    `done_tx`.
-    /// 5. **Driver loop.** Saturate the pool from `ready`, await one
-    ///    completion at a time, decrement children's indegrees on success,
-    ///    short-circuit on first failure, and exit when no more work is
-    ///    in flight.
-    /// 6. **Drain workers.** Drop `work_tx` to signal end-of-stream, await
-    ///    every worker task, and surface the first error (or cancellation).
+    /// 4. **Driver loop.** Spawn ready nodes onto a `JoinSet` (at most
+    ///    `batch_size` in flight), await one completion at a time,
+    ///    decrement children's indegrees on success, stop dispatching on
+    ///    first failure or cancellation, and exit once nothing is in flight.
+    /// 5. **Report.** Surface the first error, else cancellation, else `Ok`.
     ///
     /// ## Why one driver, many workers?
     ///
     /// All scheduling state (`ready` queue, mutable indegree map, failure
     /// flag) lives in this function and is mutated only on the driver task.
-    /// Workers are pure executors: receive a `NodeIndex`, run the lifecycle,
-    /// post the result. That keeps the scheduling logic single-threaded and
+    /// Tasks are pure executors: run one node's lifecycle and return the
+    /// result. That keeps the scheduling logic single-threaded and
     /// lock-free without giving up parallelism on the actual work.
     pub async fn run(&self, path: &Path, ctx: &Context, addr: &Addr) -> Result<()> {
-        // Bind the same id cache that `fetch` populated so workers that
-        // call `transform.get_unique_id` (e.g. inside `stage`/`transform`
-        // bodies) hit the same memoized results instead of re-walking
-        // dependency trees on every transform.
-        let ctx_handle = ctx.get_handle().with_id_cache(self.id_cache.clone());
-        let token = ctx_handle.cancellation();
-        let build_started_at = Instant::now();
-
-        // ── Step 1: resolve the target node. ──────────────────────
-        //
-        // Note: [`ConsoleEvent::BuildStarted`] is emitted by
-        // [`Scheduler::run`] *before* `Graph::fetch`, so it sequences
-        // ahead of any `NodeQueued` / `NodeCacheHit` events fired during
-        // the fetch pass. We only emit `BuildFinished` from here
-        // because it needs the failed-address list which lives on the
-        // graph.
-        let start = self
-            .index
-            .get_by_left(addr)
-            .context(error::NodeSnafu { addr: addr.clone() })?;
-        let root_node = self.graph.index(*start);
-
-        // Early exit: the target itself is already built. `fetch` populates
-        // `cache_hit`; if the root is one we don't even need to walk its
-        // dependencies — they only matter if we have to rebuild.
-        if root_node.is_cache_hit() {
-            let _ = build_started_at;
+        // Reuse the id cache `fetch` populated so workers hit memoized ids.
+        let ctx = ctx.get_handle().with_id_cache(self.id_cache.clone());
+        let missing = || error::NodeSnafu { addr: addr.clone() };
+        let start = *self.index.get_by_left(addr).with_context(missing)?;
+        if self.graph.index(start).is_cache_hit() {
             crate::ui_finish_build!();
             return Ok(());
         }
-
-        // ── Step 2: snapshot per-root dispatch state. ─────────────────────
-        // The indegree map is the *mutable* working set; we clone the
-        // template so subsequent `run` calls on the same graph start fresh.
-        // The subgraph membership set is read-only and stays borrowed.
-        let subgraph = self
-            .subgraphs
-            .get(addr)
-            .context(error::NodeSnafu { addr: addr.clone() })?;
-        let mut indegree = self
-            .indegrees
-            .get(addr)
-            .context(error::NodeSnafu { addr: addr.clone() })?
-            .clone();
-
-        // ── Step 3: cache-hit cascade. ────────────────────────────────────
-        // Initial Kahn frontier: all indegree-0 nodes (the dependency
-        // leaves). For each, if it's already in the build cache we skip
-        // dispatch, mark it Success, and propagate to its children — which
-        // may themselves be cache hits, and so on. The cascade can promote
-        // entire subtrees to Success without ever spawning a worker.
-        //
-        // Non-hit frontier nodes drop into `ready` for the dispatcher.
-        let mut cascade: VecDeque<NodeIndex> = indegree
-            .iter()
-            .filter_map(|(n, d)| if *d == 0 { Some(*n) } else { None })
-            .collect();
-        let mut ready: VecDeque<NodeIndex> = VecDeque::new();
-        while let Some(n) = cascade.pop_front() {
-            let node = self.graph.index(n);
-            if node.is_cache_hit() {
-                node.set_success();
-                // Decrement each in-subgraph child's indegree; any that
-                // hit zero join the cascade so we can keep promoting.
-                for (_, c) in self.graph.children(n).iter(&self.graph) {
-                    if !subgraph.contains(&c) {
-                        continue;
-                    }
-                    let d = indegree.get_mut(&c).context(error::SubgraphSnafu)?;
-                    *d = d.saturating_sub(1);
-                    if *d == 0 {
-                        cascade.push_back(c);
+        // Indegree keys are exactly this root's subgraph; promote cache hits from the leaves.
+        let mut indegree = self.indegrees.get(addr).with_context(missing)?.clone();
+        let leaves = indegree.iter().filter(|(_, degree)| **degree == 0);
+        let mut cascade: VecDeque<_> = leaves.map(|(idx, _)| *idx).collect();
+        // Mark a node successful and queue children whose dependencies are now all done.
+        let mut mark_success = |idx: NodeIndex, queue: &mut VecDeque<NodeIndex>| {
+            self.graph.index(idx).set_success();
+            for (_, child) in self.graph.children(idx).iter(&self.graph) {
+                if let Some(degree) = indegree.get_mut(&child) {
+                    *degree -= 1;
+                    if *degree == 0 {
+                        queue.push_back(child);
                     }
                 }
+            }
+        };
+        let mut ready = VecDeque::new();
+        while let Some(idx) = cascade.pop_front() {
+            if self.graph.index(idx).is_cache_hit() {
+                mark_success(idx, &mut cascade);
             } else {
-                // Not a cache hit — this is real work for the worker pool.
-                ready.push_back(n);
+                ready.push_back(idx);
             }
         }
-
-        // ── Step 4: spawn the worker pool. ────────────────────────────────
-        // Two flume channels:
-        //   - work_tx/work_rx: driver -> workers, carries NodeIndex.
-        //   - done_tx/done_rx: workers -> driver, carries (idx, result).
-        // Capacities equal `batch_size` so the driver never blocks on send
-        // while the pool has free slots.
-        //
-        // flume's `Receiver` is `Clone` and MPMC-native, so every worker
-        // can `recv_async().await` in parallel with no shared mutex. The
-        // previous `Arc<Mutex<work_rx>>` briefly serialized worker
-        // wakeups: only one worker could be parked on `recv` at a time,
-        // so a burst of `try_send`s from the driver woke workers one at
-        // a time instead of fanning out.
-        let (work_tx, work_rx) = flume::bounded::<NodeIndex>(self.batch_size as usize);
-        let (done_tx, done_rx) =
-            flume::bounded::<(NodeIndex, Result<Artifact>)>(self.batch_size as usize);
-
-        let mut worker_handles: Vec<JoinHandle<Result<()>>> = Vec::new();
-        for _ in 0..self.batch_size {
-            let work_rx = work_rx.clone();
-            let done_tx = done_tx.clone();
-            let ctx_clone = ctx_handle.clone();
-            let path_buf = path.to_path_buf();
-            let graph = self.graph.clone();
-            let token = token.clone();
-            worker_handles.push(tokio::spawn(async move {
-                loop {
-                    // `Err(RecvError::Disconnected)` means every `work_tx`
-                    // clone has been dropped by the driver; we're done.
-                    let Ok(idx) = work_rx.recv_async().await else {
-                        return Ok::<(), error::SchedulerError>(());
-                    };
-                    let node = graph.index(idx).clone();
-                    let transform = match ctx_clone.get(&node.addr) {
-                        Some(t) => t,
-                        None => {
-                            // Vanishingly unlikely (the transform was here
-                            // when `add` ran) but report it cleanly anyway.
-                            let _ = done_tx
-                                .send_async((
-                                    idx,
-                                    error::ProjectTransformSnafu {
-                                        addr: node.addr.clone(),
-                                    }
-                                    .fail(),
-                                ))
-                                .await;
-                            continue;
-                        }
-                    };
-                    // `fetch` is required to have run before `run`, so the
-                    // id is always populated by this point.
-                    let id = node.id().context(error::InfallableSnafu)?.clone();
-                    let result = run_transform_lifecycle(
-                        &ctx_clone, &path_buf, &node, &transform, &id, &token,
-                    )
-                    .await;
-                    // If the driver has gone away (done_rx dropped) there's
-                    // nobody left to report to — exit quietly.
-                    if done_tx.send_async((idx, result)).await.is_err() {
-                        return Ok::<(), error::SchedulerError>(());
-                    }
-                }
-            }));
-        }
-        // Drop the driver's clone of `done_tx` so once every worker exits,
-        // `done_rx.recv()` returns `None` instead of hanging forever.
-        drop(done_tx);
-
-        // ── Step 5: driver loop. ──────────────────────────────────────────
-        // Invariants:
-        //   - `inflight` == number of items posted on `work_tx` minus
-        //     number of items received on `done_rx`.
-        //   - `ready` only contains nodes whose indegree has reached 0 and
-        //     which are not already cache hits.
-        //   - Once `failed` is set or the cancellation token fires, no new
-        //     work is dispatched; we drain in-flight tasks then exit.
-        let mut inflight: usize = 0;
-        let mut failed = false;
-        let mut first_error: Option<error::SchedulerError> = None;
-
+        let mut running = JoinSet::new();
+        let mut outcome = Ok(());
         loop {
-            // Saturate the pool: push ready work into `work_tx` until
-            // either we run out of ready nodes or hit the concurrency cap.
-            // We pause dispatching on failure or cancellation so the
-            // remaining in-flight tasks can drain naturally.
-            while !ready.is_empty()
-                && inflight < self.batch_size as usize
-                && !failed
-                && !token.is_cancelled()
+            while running.len() < self.batch_size as usize
+                && outcome.is_ok()
+                && !ctx.cancellation().is_cancelled()
+                && let Some(idx) = ready.pop_front()
             {
-                let n = ready.pop_front().context(error::InfallableSnafu)?;
-                self.graph.index(n).set_running();
-                // `try_send` is infallible here: channel capacity is
-                // `batch_size` and `inflight < batch_size` guarantees space.
-                // flume's `TrySendError::Disconnected` is only reachable if
-                // every receiver clone dropped, which requires every
-                // worker task to have finished — but we've established
-                // above that `inflight < batch_size` and workers only
-                // exit when `work_tx` is dropped (below).
-                work_tx.try_send(n).ok().context(error::InfallableSnafu)?;
-                inflight += 1;
+                let node = self.graph.index(idx).clone();
+                node.set_running();
+                let ctx = ctx.clone();
+                let path = path.to_path_buf();
+                let lifecycle = async move {
+                    let addr = node.addr.clone();
+                    let missing_transform = error::ProjectTransformSnafu { addr };
+                    let transform = ctx.get(&node.addr).context(missing_transform)?;
+                    let id = node.id().context(error::InfallableSnafu)?;
+                    let token = ctx.cancellation();
+                    run_transform_lifecycle(&ctx, &path, &node, &transform, id, &token).await
+                };
+                running.spawn(async move { (idx, lifecycle.await) });
             }
-
-            // Termination condition: nothing in flight means no more work
-            // can become ready. (`ready` may still hold items if we exited
-            // the dispatch loop via `failed`/`cancelled`; that's fine —
-            // they're abandoned on purpose.)
-            if inflight == 0 {
+            let Some(joined) = running.join_next().await else {
                 break;
-            }
-
-            // Block on the next completion. `Err(Disconnected)` is
-            // treated as an invariant violation: we still hold the
-            // original `work_tx`, so worker clones of `done_tx` stay
-            // alive while there's anything to wait for.
-            let (idx, res) = done_rx
-                .recv_async()
-                .await
-                .ok()
-                .context(error::InfallableSnafu)?;
-            inflight -= 1;
+            };
+            let (idx, result) = joined.context(error::JoinSnafu)?;
             let node = self.graph.index(idx);
-            match res {
-                Ok(_) => {
-                    node.set_success();
-                    // On success, decrement children's indegrees and queue
-                    // any newly-ready ones. Suppressed during failure /
-                    // cancellation so we don't widen the dispatch front.
-                    if !failed && !token.is_cancelled() {
-                        for (_, c) in self.graph.children(idx).iter(&self.graph) {
-                            if !subgraph.contains(&c) {
-                                continue;
-                            }
-                            let d = indegree.get_mut(&c).context(error::InfallableSnafu)?;
-                            *d = d.saturating_sub(1);
-                            if *d == 0 {
-                                ready.push_back(c);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Fail-fast: latch the first error, mark the node
-                    // failed, and clear `ready` so no further dispatch
-                    // happens. We still need to drain `inflight` tasks
-                    // so workers don't leak.
-                    crate::ui_error!(
-                        subsystem = "transform",
-                        component = "scheduler",
-                        op = "execution",
-                        id = node.addr;
-                        "{} failed: {e}",
-                        node.addr
-                    );
-                    crate::ui_update_task!(
-                        subsystem = "transform",
-                        component = "scheduler",
-                        op = "execution";
-                        &node.addr.to_string(),
-                        crate::log::TaskStatus::Failed,
-                        Some(e.to_string())
-                    );
-                    node.set_failed();
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                    failed = true;
-                    ready.clear();
-                }
-            }
-            // Cooperative cancellation: a quit prompt from `execute`
-            // flips the same token. Clear `ready` so we stop feeding the
-            // pool but let the drain proceed normally.
-            if token.is_cancelled() {
-                ready.clear();
+            if let Err(e) = result {
+                crate::ui_error!(
+                    subsystem = "transform",
+                    component = "scheduler",
+                    op = "execution",
+                    id = node.addr;
+                    "{} failed: {e}",
+                    node.addr
+                );
+                crate::ui_update_task!(
+                    subsystem = "transform",
+                    component = "scheduler",
+                    op = "execution";
+                    &node.addr.to_string(),
+                    crate::log::TaskStatus::Failed,
+                    Some(e.to_string())
+                );
+                node.set_failed();
+                // Fail fast, keeping the first error.
+                outcome = outcome.and(Err(e));
+            } else {
+                mark_success(idx, &mut ready);
             }
         }
-        // Closing `work_tx` lets workers see end-of-stream and exit their
-        // recv loops; we then await each so panics surface as `JoinError`.
-        drop(work_tx);
-        for h in worker_handles {
-            h.await.context(error::JoinSnafu)??;
-        }
-
-        // Failure takes precedence over cancellation in error reporting:
-        // a real failure is more actionable than the generic "cancelled".
-        if let Some(e) = first_error {
-            // Collect failed addresses for the BuildFinished payload
-            // before we surrender the graph reference. Skip any node
-            // whose index is not in the index map (defensive) or not
-            // in this root's subgraph \u2014 the previous `unwrap_or(*start)`
-            // fallback misclassified orphans as in-subgraph (P1).
-            let failed_addrs: Vec<Addr> = self
-                .graph
-                .node_references()
-                .filter_map(|(_, node)| {
-                    let idx = self.index.get_by_left(&node.addr).copied()?;
-                    if subgraph.contains(&idx)
-                        && matches!(
-                            node.status.load(std::sync::atomic::Ordering::SeqCst),
-                            x if x == super::node::NodeStatus::Failed as u8
-                        )
-                    {
-                        Some(node.addr.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let _ = (build_started_at, &failed_addrs);
-            crate::ui_finish_build!();
-            return Err(e);
-        }
-        if token.is_cancelled() {
-            crate::ui_finish_build!();
-            return error::CancelledSnafu.fail();
-        }
-
         crate::ui_finish_build!();
+        // Failure takes precedence over cancellation.
+        outcome?;
+        ensure!(!ctx.cancellation().is_cancelled(), error::CancelledSnafu);
         Ok(())
     }
 }
