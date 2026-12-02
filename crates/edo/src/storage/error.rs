@@ -37,7 +37,8 @@ pub enum StorageError {
     /// A propagated context-layer error (e.g. project/config issues).
     #[snafu(transparent)]
     Project {
-        source: crate::context::ContextError,
+        #[snafu(source(from(crate::context::ContextError, Box::new)))]
+        source: Box<crate::context::ContextError>,
     },
     /// A built-in regular expression failed to compile (should never happen).
     #[snafu(display("[FATAL] Built-in regular expression is invalid: {source}"))]

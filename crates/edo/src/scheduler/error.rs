@@ -11,7 +11,8 @@ use crate::context::Addr;
 pub enum SchedulerError {
     #[snafu(transparent)]
     Cache {
-        source: crate::storage::StorageError,
+        #[snafu(source(from(crate::storage::StorageError, Box::new)))]
+        source: Box<crate::storage::StorageError>,
     },
     #[snafu(display("execution was cancelled"))]
     Cancelled,
