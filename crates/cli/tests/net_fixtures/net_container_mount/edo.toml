@@ -1,0 +1,25 @@
+schema-version = "1"
+
+[vendor.public-ecr]
+kind = "image"
+uri  = "public.ecr.aws/docker/library"
+
+[requires.gcc]
+kind = "image"
+at   = "=14.3.0"
+
+[environment.gcc]
+kind   = "container"
+source = ["//net_container_mount/gcc"]
+
+[transform.build]
+kind        = "script"
+environment = "//net_container_mount/gcc"
+mounts      = [{ source = "net_container_mount/tool.sh", target = "/opt/test/bin/tool" }]
+commands    = [
+  "set -e",
+  "/opt/test/bin/tool > {{install-root}}/out",
+  "if touch /opt/test/bin/tool 2>/dev/null; then echo 'mount is writable' >&2; exit 1; fi",
+  "chmod 000 /opt/test/bin/tool 2>/dev/null || true",
+  "chown 1:1 /opt/test/bin/tool 2>/dev/null || true",
+]

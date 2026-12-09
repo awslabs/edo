@@ -1,0 +1,6 @@
+schema-version = "1"
+
+[transform.build]
+kind     = "script"
+mounts   = [{ source = "local_mount/tool.sh", target = "/opt/test/bin/tool" }]
+commands = ["/opt/test/bin/tool > {{install-root}}/out"]

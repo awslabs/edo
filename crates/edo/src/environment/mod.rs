@@ -101,11 +101,13 @@ pub fn sanitize_path_hint(hint: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+mod attachment;
 pub mod error;
 mod farm;
 mod helpers;
 mod vfs;
 
+pub use attachment::{Attachment, Mount, validate_mounts};
 pub use error::EnvironmentError;
 pub use farm::*;
 pub use helpers::{shell_quote, shell_quote_path};
@@ -130,6 +132,15 @@ pub trait Environment {
     async fn get_env(&self, key: &str) -> Option<String>;
     /// Setup the environment for execution
     async fn setup(&self, log: &Log, storage: &Storage) -> EnvResult<()>;
+    /// Attach host resources before `up()`. The default rejects any non-empty
+    /// input with [`EnvironmentError::AttachmentsUnsupported`].
+    async fn attach(&self, _log: &Log, attachments: &[Attachment]) -> EnvResult<()> {
+        if attachments.is_empty() {
+            Ok(())
+        } else {
+            error::AttachmentsUnsupportedSnafu.fail()
+        }
+    }
     /// Spin the environment up
     async fn up(&self, log: &Log) -> EnvResult<()>;
     /// Spin the environment down
@@ -421,5 +432,77 @@ mod tests {
             .unwrap();
 
         assert_eq!(*written.lock().unwrap(), vec![expected]);
+    }
+
+    // ── Environment::attach default ─────────────────────────────────────
+
+    /// Minimal environment that relies on every defaulted trait method.
+    struct Bare;
+
+    #[async_trait]
+    impl EnvironmentImpl for Bare {
+        async fn expand(&self, _: &Path) -> EnvResult<PathBuf> {
+            unimplemented!()
+        }
+        async fn create_dir(&self, _: &Path) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn set_env(&self, _: &str, _: &str) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn get_env(&self, _: &str) -> Option<String> {
+            unimplemented!()
+        }
+        async fn setup(&self, _: &Log, _: &Storage) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn up(&self, _: &Log) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn down(&self, _: &Log) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn clean(&self, _: &Log) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn write_bytes(&self, _: &Path, _: &[u8]) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn write_stream(&self, _: &Path, _: Reader) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn unpack_stream(&self, _: &Path, _: &MediaType, _: Reader) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn read_bytes(&self, _: &Path) -> EnvResult<Vec<u8>> {
+            unimplemented!()
+        }
+        async fn read_stream(&self, _: &Path, _: Writer) -> EnvResult<()> {
+            unimplemented!()
+        }
+        async fn execute(&self, _: &Log, _: &Id, _: &Path, _: &str) -> EnvResult<bool> {
+            unimplemented!()
+        }
+        fn shell(&self, _: &Path) -> EnvResult<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn default_attach_rejects_non_empty_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = crate::context::logmgr::test_support::shared_log_manager().await;
+        let log = Log::new(&mgr, dir.path().join("attach.log")).unwrap();
+        let env = Environment::new(Bare);
+        env.attach(&log, &[]).await.unwrap();
+        let mount = Attachment::Mount(Mount {
+            source: dir.path().to_path_buf(),
+            target: PathBuf::from("/opt/x"),
+        });
+        assert!(matches!(
+            env.attach(&log, &[mount]).await,
+            Err(EnvironmentError::AttachmentsUnsupported)
+        ));
     }
 }

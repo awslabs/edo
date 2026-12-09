@@ -51,6 +51,9 @@ impl FromElement for LocalFarm {
 }
 
 /// A local build environment rooted at a filesystem path.
+///
+/// Attachments are unsupported: the host cannot enforce read-only mounts at
+/// arbitrary paths, so `attach` keeps the failing default.
 pub struct LocalEnv {
     path: PathBuf,
     env: DashMap<String, String>,
@@ -373,5 +376,40 @@ pub mod error {
                 source: Box::new(value),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edo::environment::{Attachment, EnvironmentError, Mount};
+
+    #[tokio::test]
+    async fn attachments_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = edo::context::LogManager::init(
+            std::env::temp_dir().join("edo-core-test-logs"),
+            edo::context::LogVerbosity::Info,
+            edo::context::EventLog::Disabled,
+        )
+        .await
+        .unwrap();
+        let log = Log::new(&mgr, dir.path().join("local.log")).unwrap();
+        let env = LocalEnv {
+            path: dir.path().join("env"),
+            env: DashMap::new(),
+        };
+        env.attach(&log, &[]).await.unwrap();
+        let err = env
+            .attach(
+                &log,
+                &[Attachment::Mount(Mount {
+                    source: dir.path().to_path_buf(),
+                    target: PathBuf::from("/opt/test"),
+                })],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EnvironmentError::AttachmentsUnsupported));
     }
 }

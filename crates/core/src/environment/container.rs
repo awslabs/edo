@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use regex::Regex;
 use snafu::ResultExt;
 use snafu::{OptionExt, ensure};
@@ -15,7 +16,11 @@ use which::which;
 
 use edo::{
     context::{Addr, Context, Element, FromElement, Log},
-    environment::{EnvResult, Environment, EnvironmentImpl, FarmImpl},
+    environment::{
+        Attachment, EnvResult, Environment, EnvironmentImpl, FarmImpl, Mount,
+        error::{AttachAfterUpSnafu, AttachmentsUnsupportedSnafu},
+        validate_mounts,
+    },
     record,
     source::Source,
     storage::{Id, MediaType, Storage},
@@ -420,6 +425,8 @@ impl FarmImpl for ContainerFarm {
             running: AtomicBool::new(false),
             tag: image_tag,
             env: DashMap::new(),
+            mounts: Mutex::new(Vec::new()),
+            sealed: AtomicBool::new(false),
         }))
     }
 }
@@ -433,6 +440,10 @@ pub struct Container {
     tag: String,
     running: AtomicBool,
     env: DashMap<String, String>,
+    /// Read-only host mounts added by `attach`, applied in `up`.
+    mounts: Mutex<Vec<Mount>>,
+    /// Set by `up` before it snapshots `mounts`; `attach` checks it under the lock.
+    sealed: AtomicBool,
 }
 
 unsafe impl Send for Container {}
@@ -532,11 +543,7 @@ impl Container {
     }
 
     fn local_path(&self, path: &Path) -> EnvResult<PathBuf> {
-        let home = if self.user == "root" {
-            PathBuf::from("/root")
-        } else {
-            PathBuf::from(format!("/home/{}", self.user))
-        };
+        let home = self.home();
         let relative = path.strip_prefix(home).unwrap_or(path);
         let mut local = PathBuf::new();
         for component in relative.components() {
@@ -563,6 +570,57 @@ impl Container {
             args.push(format!("{}={}", entry.key(), entry.value()));
         }
     }
+
+    /// Arguments for the `<cli> run` invocation that starts the container.
+    fn run_args(&self) -> Vec<String> {
+        // `exec`: docker mounts `--tmpfs` noexec by default (podman doesn't),
+        // which breaks self-extracting installers (e.g. makeself-based NVIDIA
+        // `.run` files) that execute scripts out of `$TMPDIR`.
+        let mut args = vec![
+            "run".to_string(),
+            "-it".to_string(),
+            "-d".to_string(),
+            "--security-opt".to_string(),
+            "label=disable".to_string(),
+            "--tmpfs".to_string(),
+            "/tmp:exec".to_string(),
+        ];
+        if !self.config.network {
+            args.push("--network=none".to_string());
+        }
+        if let Some(limit) = self.config.pids_limit {
+            args.push("--pids-limit".to_string());
+            args.push(limit.to_string());
+        }
+        for ulimit in &self.config.ulimits {
+            args.push("--ulimit".to_string());
+            args.push(ulimit.clone());
+        }
+        args.push("--mount".to_string());
+        args.push(format!(
+            "src={},dst={},type=bind",
+            std::path::absolute(self.path.clone()).unwrap().display(),
+            self.home()
+        ));
+        for mount in self.mounts.lock().iter() {
+            args.push("--mount".to_string());
+            args.push(format!(
+                "type=bind,src={},dst={},readonly",
+                mount.source.display(),
+                mount.target.display()
+            ));
+        }
+        if self.user == "root" {
+            args.push("-u".into());
+            args.push("0:0".into());
+        }
+        self.push_env_args(&mut args);
+        args.push("--name".into());
+        args.push(self.name.clone());
+        args.push(self.tag.clone());
+        args.push("sh".into());
+        args
+    }
 }
 
 /// Wrap `cmd` so `dir` is chowned to `owner` afterwards. The command runs in a
@@ -579,10 +637,8 @@ impl EnvironmentImpl for Container {
     async fn expand(&self, path: &Path) -> EnvResult<PathBuf> {
         Ok(if path.starts_with("/") {
             path.to_path_buf()
-        } else if self.user == "root" {
-            Path::new("/root").join(path)
         } else {
-            Path::new(&format!("/home/{}", self.user)).join(path)
+            Path::new(&self.home()).join(path)
         })
     }
 
@@ -619,60 +675,48 @@ impl EnvironmentImpl for Container {
         Ok(())
     }
 
+    async fn attach(&self, log: &Log, attachments: &[Attachment]) -> EnvResult<()> {
+        let new = attachments
+            .iter()
+            .map(|attachment| match attachment {
+                Attachment::Mount(mount) => Ok(mount.clone()),
+                _ => AttachmentsUnsupportedSnafu.fail(),
+            })
+            .collect::<EnvResult<Vec<Mount>>>()?;
+        let mut mounts = self.mounts.lock();
+        ensure!(!self.sealed.load(Ordering::SeqCst), AttachAfterUpSnafu);
+        let home = self.home();
+        validate_mounts(&mounts, &new, &[Path::new(&home), Path::new("/tmp")])?;
+        for mount in &new {
+            record!(
+                log,
+                "attach",
+                "{:?} -> {:?} (ro)",
+                mount.source,
+                mount.target
+            );
+        }
+        mounts.extend(new);
+        Ok(())
+    }
+
     #[tracing::instrument(name = "container-up", skip_all, fields(container = %self.name))]
     async fn up(&self, log: &Log) -> EnvResult<()> {
         if self.running.load(Ordering::SeqCst) {
             return Ok(());
         }
         let cli = &self.config.cli;
-        // `exec`: docker mounts `--tmpfs` noexec by default (podman doesn't),
-        // which breaks self-extracting installers (e.g. makeself-based NVIDIA
-        // `.run` files) that execute scripts out of `$TMPDIR`.
-        let mut args = vec![
-            "run".to_string(),
-            "-it".to_string(),
-            "-d".to_string(),
-            "--security-opt".to_string(),
-            "label=disable".to_string(),
-            "--tmpfs".to_string(),
-            "/tmp:exec".to_string(),
-        ];
-        if !self.config.network {
-            args.push("--network=none".to_string());
-        }
-        if let Some(limit) = self.config.pids_limit {
-            args.push("--pids-limit".to_string());
-            args.push(limit.to_string());
-        }
-        for ulimit in &self.config.ulimits {
-            args.push("--ulimit".to_string());
-            args.push(ulimit.clone());
-        }
-        if self.user == "root" {
-            args.push("--mount".to_string());
-            args.push(format!(
-                "src={},dst=/root,type=bind",
-                std::path::absolute(self.path.clone()).unwrap().display()
-            ));
-            args.push("-u".into());
-            args.push("0:0".into());
-        } else {
-            let home_path = format!("/home/{}", self.user);
-            args.push("--mount".into());
-            args.push(format!(
-                "src={},dst={home_path},type=bind",
-                std::path::absolute(self.path.clone()).unwrap().display()
-            ));
-        }
-        self.push_env_args(&mut args);
-        args.push("--name".into());
-        args.push(self.name.clone());
-        args.push(self.tag.clone());
-        args.push("sh".into());
+        self.sealed.store(true, Ordering::SeqCst);
+        let args = self.run_args();
         record!(log, "launch", "{:?} {}", cli, args.join(" "));
-        let launch_success = edo::util::cmd_noinput(".", log, cli, args, &from_dash(&self.env))
-            .context(error::RuntimeSnafu)?;
-        ensure!(launch_success, error::LaunchFailedSnafu);
+        let launched = edo::util::cmd_noinput(".", log, cli, args, &from_dash(&self.env));
+        if !matches!(launched, Ok(true)) {
+            self.sealed.store(false, Ordering::SeqCst);
+        }
+        ensure!(
+            launched.context(error::RuntimeSnafu)?,
+            error::LaunchFailedSnafu
+        );
         self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -691,6 +735,7 @@ impl EnvironmentImpl for Container {
             &from_dash(&self.env),
         );
         self.running.store(false, Ordering::SeqCst);
+        self.sealed.store(false, Ordering::SeqCst);
         let rm_status = rm_status.context(error::RuntimeSnafu)?;
         ensure!(
             rm_status,
@@ -1168,6 +1213,221 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    fn mount(source: &Path, target: &str) -> Attachment {
+        Attachment::Mount(Mount {
+            source: source.to_path_buf(),
+            target: PathBuf::from(target),
+        })
+    }
+
+    /// A log at `<dir>/attach.log`. The process-wide manager keeps the log
+    /// directory of whichever test initialises it first, so it must outlive
+    /// this test; the file path is chosen here instead.
+    async fn test_log(dir: &Path) -> Log {
+        let mgr = edo::context::LogManager::init(
+            std::env::temp_dir().join("edo-core-test-logs"),
+            edo::context::LogVerbosity::Info,
+            edo::context::EventLog::Disabled,
+        )
+        .await
+        .unwrap();
+        Log::new(&mgr, dir.join("attach.log")).unwrap()
+    }
+
+    fn argv_prefix(workspace: &Path) -> Vec<String> {
+        [
+            "run",
+            "-it",
+            "-d",
+            "--security-opt",
+            "label=disable",
+            "--tmpfs",
+            "/tmp:exec",
+            "--network=none",
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain([
+            "--mount".to_string(),
+            format!(
+                "src={},dst=/root,type=bind",
+                std::path::absolute(workspace).unwrap().display()
+            ),
+        ])
+        .collect()
+    }
+
+    fn argv_suffix() -> Vec<String> {
+        ["-u", "0:0", "--name", "test", "test", "sh"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    fn base_container(workspace: &Path) -> Container {
+        let mut c = container("root", false, workspace);
+        c.config.network = false;
+        c.config.pids_limit = None;
+        c.config.ulimits.clear();
+        c
+    }
+
+    #[tokio::test]
+    async fn run_args_emit_one_readonly_mount_per_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let workspace = dir.path().join("ws");
+        let host = dir.path().join("tool");
+        std::fs::write(&host, b"").unwrap();
+
+        // 0 mounts
+        let c = base_container(&workspace);
+        c.attach(&log, &[]).await.unwrap();
+        let mut expected = argv_prefix(&workspace);
+        expected.extend(argv_suffix());
+        assert_eq!(c.run_args(), expected);
+
+        // 1 mount
+        let c = base_container(&workspace);
+        c.attach(&log, &[mount(&host, "/opt/test/bin/tool")])
+            .await
+            .unwrap();
+        let mut expected = argv_prefix(&workspace);
+        expected.push("--mount".into());
+        expected.push(format!(
+            "type=bind,src={},dst=/opt/test/bin/tool,readonly",
+            host.display()
+        ));
+        expected.extend(argv_suffix());
+        assert_eq!(c.run_args(), expected);
+
+        // N mounts across several attach calls, in order
+        let c = base_container(&workspace);
+        c.attach(&log, &[mount(&host, "/opt/a"), mount(dir.path(), "/opt/b")])
+            .await
+            .unwrap();
+        c.attach(&log, &[mount(&host, "/usr/local/bin/c")])
+            .await
+            .unwrap();
+        let mut expected = argv_prefix(&workspace);
+        for (src, dst) in [
+            (host.as_path(), "/opt/a"),
+            (dir.path(), "/opt/b"),
+            (host.as_path(), "/usr/local/bin/c"),
+        ] {
+            expected.push("--mount".into());
+            expected.push(format!(
+                "type=bind,src={},dst={dst},readonly",
+                src.display()
+            ));
+        }
+        expected.extend(argv_suffix());
+        assert_eq!(c.run_args(), expected);
+
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert!(logged.contains("attach"), "mounts must be recorded");
+    }
+
+    #[tokio::test]
+    async fn attach_after_up_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        use std::os::unix::fs::PermissionsExt;
+        let cli = dir.path().join("runtime");
+        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c = container("root", false, dir.path());
+        c.config.cli = cli.clone();
+        c.up(&log).await.unwrap();
+        assert!(matches!(
+            c.attach(&log, &[mount(dir.path(), "/opt/a")]).await,
+            Err(edo::environment::EnvironmentError::AttachAfterUp)
+        ));
+        c.down(&log).await.unwrap();
+
+        // A failed launch leaves the environment open to attachments.
+        std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(c.up(&log).await.is_err());
+        c.attach(&log, &[mount(dir.path(), "/opt/a")])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_is_rejected_once_launch_has_begun() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let c = container("root", false, dir.path());
+        // `up` seals before it snapshots mounts, ahead of setting `running`.
+        c.sealed.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            c.attach(&log, &[mount(dir.path(), "/opt/a")]).await,
+            Err(edo::environment::EnvironmentError::AttachAfterUp)
+        ));
+        assert!(c.mounts.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attach_validates_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let host = dir.path();
+        let missing = dir.path().join("missing");
+        for user in ["root", "builder"] {
+            let home = if user == "root" {
+                "/root/tool".to_string()
+            } else {
+                format!("/home/{user}/tool")
+            };
+            // (attachments, expected `EnvironmentError` variant)
+            let cases = [
+                (vec![mount(host, "opt/a")], "MountNotAbsolute"),
+                (vec![mount(Path::new("rel"), "/opt/a")], "MountNotAbsolute"),
+                (vec![mount(host, "/opt/../etc")], "MountTraversal"),
+                (vec![mount(&missing, "/opt/a")], "MountSourceMissing"),
+                (vec![mount(host, &home)], "MountTargetReserved"),
+                (vec![mount(host, "/tmp/tool")], "MountTargetReserved"),
+                (
+                    vec![mount(host, "/opt/x,dst=/root")],
+                    "MountInvalidCharacter",
+                ),
+                (
+                    vec![mount(host, "/opt/a"), mount(host, "/opt/a")],
+                    "MountTargetConflict",
+                ),
+                (
+                    vec![mount(host, "/opt"), mount(host, "/opt/a")],
+                    "MountTargetConflict",
+                ),
+            ];
+            for (attachments, variant) in cases {
+                let c = container(user, false, dir.path());
+                let err = c.attach(&log, &attachments).await.unwrap_err();
+                assert!(
+                    format!("{err:?}").starts_with(&format!("{variant} ")),
+                    "{user}: {attachments:?} gave {err:?}, expected {variant}"
+                );
+                assert!(c.mounts.lock().is_empty(), "failed attach must not store");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mount_targets_cannot_be_read_back_as_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let host = dir.path().join("tool");
+        std::fs::write(&host, b"secret").unwrap();
+        let c = container("root", false, &dir.path().join("ws"));
+        c.attach(&log, &[mount(&host, "/opt/test/bin/tool")])
+            .await
+            .unwrap();
+        let target = Path::new("/opt/test/bin/tool");
+        assert!(c.read_bytes(target).await.is_err());
+        let writer = Writer::new("sink".into(), tokio::io::sink());
+        assert!(c.read_stream(target, writer).await.is_err());
+    }
+
     #[test]
     fn env_vars_are_passed_as_separate_flags() {
         let container = container("root", false, Path::new("workspace"));
@@ -1407,6 +1667,8 @@ mod tests {
             tag: "test".into(),
             running: AtomicBool::new(false),
             env: DashMap::new(),
+            mounts: Mutex::new(Vec::new()),
+            sealed: AtomicBool::new(false),
         }
     }
 
