@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -6,13 +6,17 @@ use async_trait::async_trait;
 use handlebars::Handlebars;
 use indexmap::IndexMap;
 use ocilot::models::Platform;
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use edo::{
     context::{Addr, Context, Element, FromElement, Handle, Log},
-    environment::{Attachment, Environment, Mount, Vfs},
+    environment::{
+        Attachment, DEFAULT_SECRET_DIR, DEFAULT_SECRET_MODE, Environment, Mount, Secret,
+        SecretSource, Vfs,
+    },
     source::Source,
     storage::{
         Artifact, ArtifactStageOptions, Compression, Config, Digest, DigestBuilder, Id,
@@ -39,6 +43,105 @@ pub struct ScriptOptions {
     /// Host paths mounted read-only into the environment.
     #[serde(default)]
     mounts: Vec<ScriptMount>,
+    /// Secrets made available read-only inside the environment.
+    #[serde(default)]
+    secrets: Vec<ScriptSecret>,
+}
+
+/// One `secrets` entry. Exactly one of `file` (a host file, mounted
+/// directly) or `env` (an environment variable of the edo process) supplies
+/// the value, read only when the transform attaches its environment. The
+/// id, fingerprint, target and (`env` only) mode feed the unique id; the
+/// value never does.
+#[derive(serde::Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptSecret {
+    id: String,
+    /// Non-secret identity of the value, e.g. a certificate SHA-256.
+    fingerprint: String,
+    /// Host file; a relative path resolves against the project directory.
+    file: Option<PathBuf>,
+    /// Name of an environment variable of the edo process.
+    env: Option<String>,
+    /// Target path; default `/run/secrets/<id>`.
+    target: Option<PathBuf>,
+    /// File mode for `env` secrets; default `0o400`. Rejected for `file`
+    /// secrets, which keep their host mode.
+    mode: Option<u32>,
+}
+
+impl ScriptSecret {
+    /// Checks the entry without reading its value, resolves a relative
+    /// `file` against `project_dir`, and keeps an `env` variable out of every
+    /// child process edo starts.
+    fn prepare(&mut self, project_dir: &Path) -> Result<(), error::Error> {
+        let id = self.id.as_str();
+        let fail = |reason| error::SecretConfigSnafu { id, reason }.fail();
+        match (&mut self.file, &self.env) {
+            (Some(file), None) => {
+                if self.mode.is_some() {
+                    return fail(
+                        "`mode` only applies to `env` secrets; a `file` secret keeps its host mode",
+                    );
+                }
+                if file.is_relative() {
+                    *file = project_dir.join(&*file);
+                }
+            }
+            (None, Some(var)) => edo::util::scrub_env(var),
+            _ => return fail("exactly one of `file` or `env` is required"),
+        }
+        let shape = Secret::new(id, SecretSource::File(PathBuf::new()), "");
+        if shape.validate().is_err() {
+            return fail("id must match [A-Za-z0-9._-]+");
+        }
+        Ok(())
+    }
+
+    fn target(&self) -> PathBuf {
+        self.target
+            .clone()
+            .unwrap_or_else(|| Path::new(DEFAULT_SECRET_DIR).join(&self.id))
+    }
+
+    /// The mode the secret gets inside the environment, if edo sets it.
+    fn mode(&self) -> Option<u32> {
+        self.env
+            .is_some()
+            .then(|| self.mode.unwrap_or(DEFAULT_SECRET_MODE))
+    }
+
+    /// Reads the secret value. Errors name the id only.
+    fn resolve(&self) -> Result<Secret, error::Error> {
+        let id = self.id.as_str();
+        let source = match (&self.file, &self.env) {
+            (Some(file), _) => {
+                ensure!(
+                    file.is_file(),
+                    error::SecretConfigSnafu {
+                        id,
+                        reason: "file does not exist",
+                    }
+                );
+                SecretSource::File(file.clone())
+            }
+            (None, Some(var)) => {
+                let value = std::env::var_os(var).context(error::SecretConfigSnafu {
+                    id,
+                    reason: "environment variable is not set",
+                })?;
+                SecretSource::Bytes(Zeroizing::new(value.into_vec()))
+            }
+            (None, None) => unreachable!("checked by ScriptSecret::prepare"),
+        };
+        Ok(Secret {
+            id: self.id.clone(),
+            source,
+            target: Some(self.target()),
+            mode: self.mode().unwrap_or(DEFAULT_SECRET_MODE),
+            fingerprint: self.fingerprint.clone(),
+        })
+    }
 }
 
 /// One `mounts` entry: a host `source` mounted read-only at `target`.
@@ -119,6 +222,151 @@ async fn mount_digest(source: &Path, cancel: &CancellationToken) -> Result<Vec<u
     Ok(hash.build().hash().to_vec())
 }
 
+/// Feeds what a build sees of `secrets` into `hash`: identity, target and
+/// mode, never bytes or host paths.
+fn update_secrets(hash: &mut DigestBuilder, secrets: &[ScriptSecret]) {
+    let mut inputs: Vec<_> = secrets
+        .iter()
+        .map(|secret| {
+            (
+                format!("{}:{}", secret.id, secret.fingerprint),
+                secret.target(),
+                secret.mode(),
+            )
+        })
+        .collect();
+    inputs.sort();
+    for (identity, target, mode) in inputs {
+        hash.update(b"\0secret:");
+        update_framed(hash, identity.as_bytes());
+        update_framed(hash, target.as_os_str().as_encoded_bytes());
+        if let Some(mode) = mode {
+            hash.update(mode.to_le_bytes());
+        }
+    }
+}
+
+/// Rejects `{{secrets...}}` references in `commands` that don't name a
+/// declared secret. Templates are not strict, so a typo would otherwise
+/// render as an empty string and silently drop, say, a signing key
+/// argument. Only path expressions are checked; a template that fails to
+/// parse is left for rendering to report.
+fn check_secret_references(
+    commands: &[String],
+    secrets: &[ScriptSecret],
+) -> Result<(), error::Error> {
+    use handlebars::template::{Parameter, TemplateElement};
+    use handlebars::{Path as HbPath, PathSeg, Template};
+
+    /// `output` is set for a value that is rendered, where the bare map is
+    /// meaningless; helpers such as `each` take the map itself.
+    fn check(
+        raw: &str,
+        names: &[&str],
+        output: bool,
+        secrets: &[ScriptSecret],
+    ) -> Result<(), error::Error> {
+        let declared = |id: &str| secrets.iter().any(|secret| secret.id == id);
+        let fail = |reason: String| {
+            error::SecretReferenceSnafu {
+                reference: raw.to_string(),
+                reason,
+            }
+            .fail()
+        };
+        match names {
+            ["secret", _, ..] => fail("did you mean `secrets.<id>`?".into()),
+            ["secrets"] if output => fail("name a secret: `{{secrets.<id>}}`".into()),
+            ["secrets"] => Ok(()),
+            ["secrets", id] if declared(id) => Ok(()),
+            ["secrets", rest @ ..] => {
+                let joined = rest.join(".");
+                if declared(&joined) {
+                    return fail(format!(
+                        "ids containing `.` need brackets: `{{{{secrets.[{joined}]}}}}`"
+                    ));
+                }
+                if declared(rest[0]) {
+                    return fail(format!(
+                        "`{{{{secrets.{}}}}}` is a path and has no fields",
+                        rest[0]
+                    ));
+                }
+                let mut ids: Vec<&str> = secrets.iter().map(|secret| secret.id.as_str()).collect();
+                ids.sort();
+                fail(format!(
+                    "no secret {:?} is declared; declared: [{}] (write ids containing `.` as `secrets.[<id>]`)",
+                    rest[0],
+                    ids.join(", ")
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn param(p: &Parameter, output: bool, secrets: &[ScriptSecret]) -> Result<(), error::Error> {
+        match p {
+            Parameter::Name(name) => check(name, &[name.as_str()], output, secrets),
+            Parameter::Path(HbPath::Relative((segs, raw))) => {
+                // `../` and `@root` prefixes still reach the root context.
+                let names: Vec<&str> = segs
+                    .iter()
+                    .filter_map(|seg| match seg {
+                        PathSeg::Named(name) => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                check(raw, &names, output, secrets)
+            }
+            Parameter::Subexpression(sub) => element(&sub.element, secrets),
+            _ => Ok(()),
+        }
+    }
+
+    fn template(t: &Template, secrets: &[ScriptSecret]) -> Result<(), error::Error> {
+        t.elements.iter().try_for_each(|e| element(e, secrets))
+    }
+
+    fn element(e: &TemplateElement, secrets: &[ScriptSecret]) -> Result<(), error::Error> {
+        let (name, params, hash, blocks) = match e {
+            TemplateElement::Expression(h) | TemplateElement::HtmlExpression(h) => {
+                (&h.name, &h.params, &h.hash, [None, None])
+            }
+            TemplateElement::HelperBlock(h) => (
+                &h.name,
+                &h.params,
+                &h.hash,
+                [h.template.as_ref(), h.inverse.as_ref()],
+            ),
+            TemplateElement::DecoratorExpression(d)
+            | TemplateElement::DecoratorBlock(d)
+            | TemplateElement::PartialExpression(d)
+            | TemplateElement::PartialBlock(d) => {
+                (&d.name, &d.params, &d.hash, [d.template.as_ref(), None])
+            }
+            _ => return Ok(()),
+        };
+        let output = params.is_empty()
+            && hash.is_empty()
+            && matches!(
+                e,
+                TemplateElement::Expression(_) | TemplateElement::HtmlExpression(_)
+            );
+        param(name, output, secrets)?;
+        params.iter().try_for_each(|p| param(p, false, secrets))?;
+        hash.values().try_for_each(|p| param(p, false, secrets))?;
+        blocks
+            .into_iter()
+            .flatten()
+            .try_for_each(|t| template(t, secrets))
+    }
+
+    match Template::compile(&commands.join("\n")) {
+        Ok(compiled) => template(&compiled, secrets),
+        Err(_) => Ok(()),
+    }
+}
+
 fn default_interpreter() -> String {
     "bash".to_string()
 }
@@ -148,6 +396,10 @@ impl FromElement for ScriptTransform {
                 mount.source = ctx.project_dir().join(&mount.source);
             }
         }
+        for secret in options.secrets.iter_mut() {
+            secret.prepare(ctx.project_dir())?;
+        }
+        check_secret_references(&options.commands, &options.secrets)?;
         let environment = element
             .environment
             .clone()
@@ -225,6 +477,7 @@ impl ScriptTransform {
             hash.update(b"\0");
             hash.update(digest);
         }
+        update_secrets(&mut hash, &self.options.secrets);
         let id = Id::builder()
             .name(self.addr.to_id())
             .digest(hash.build())
@@ -251,17 +504,17 @@ impl TransformImpl for ScriptTransform {
     }
 
     async fn attachments(&self, _ctx: &Handle) -> TransformResult<Vec<Attachment>> {
-        Ok(self
-            .options
-            .mounts
-            .iter()
-            .map(|mount| {
-                Attachment::Mount(Mount {
-                    source: mount.source.clone(),
-                    target: mount.target.clone(),
-                })
+        let mounts = self.options.mounts.iter().map(|mount| {
+            Attachment::Mount(Mount {
+                source: mount.source.clone(),
+                target: mount.target.clone(),
             })
-            .collect())
+        });
+        let mut attachments: Vec<Attachment> = mounts.collect();
+        for secret in &self.options.secrets {
+            attachments.push(Attachment::Secret(secret.resolve()?));
+        }
+        Ok(attachments)
     }
 
     /// Short-circuits prepare when every input source is already present
@@ -368,18 +621,31 @@ impl TransformImpl for ScriptTransform {
             } else {
                 std::env::consts::ARCH
             };
-            let mut args = HashMap::from([
+            let mut args = serde_json::Map::new();
+            for (key, value) in [
                 ("build-root", build_root.path().to_str().unwrap()),
                 ("install-root", install_root.path().to_str().unwrap()),
                 ("arch", arch),
-            ]);
+            ] {
+                args.insert(key.into(), value.into());
+            }
 
             for (key, value) in ctx.args() {
                 if key == "arch" {
                     continue;
                 }
-                args.insert(key, value);
+                args.insert(key.clone(), value.clone().into());
             }
+
+            // `{{secrets.<id>}}` is where the secret is readable: its target
+            // in a container, the host file in a local environment.
+            let mut secrets = serde_json::Map::new();
+            for secret in &self.options.secrets {
+                let path = env.expand(&secret.target()).await?;
+                let path = path.to_str().context(error::ScriptPathSnafu)?;
+                secrets.insert(secret.id.clone(), path.into());
+            }
+            args.insert("secrets".into(), secrets.into());
 
             let script_string = script.join("\n");
             let resolved_script = handlebars
@@ -508,6 +774,10 @@ pub mod error {
         Render { source: handlebars::RenderError },
         #[snafu(display("script path is not valid utf-8"))]
         ScriptPath,
+        #[snafu(display("invalid secret {id:?}: {reason}"))]
+        SecretConfig { id: String, reason: &'static str },
+        #[snafu(display("invalid secret reference {reference:?} in commands: {reason}"))]
+        SecretReference { reference: String, reason: String },
     }
 
     impl From<Error> for TransformError {
@@ -639,6 +909,104 @@ mod tests {
         let file = digest(&tool).await.unwrap();
         fs::write(&tool, "#!/bin/bash\n").unwrap();
         assert_ne!(file, digest(&tool).await.unwrap());
+    }
+
+    fn script_secret(toml: &str) -> ScriptSecret {
+        toml::from_str(toml).unwrap()
+    }
+
+    fn secrets_digest(secrets: &[ScriptSecret]) -> Vec<u8> {
+        let mut hash = Digest::blake3();
+        update_secrets(&mut hash, secrets);
+        hash.build().hash().to_vec()
+    }
+
+    #[test]
+    fn secret_target_and_mode_feed_the_id() {
+        let base = r#"id = "k"
+fingerprint = "fp"
+env = "EDO_SCRIPT_TEST_SECRET"
+"#;
+        let digest = |extra: &str| secrets_digest(&[script_secret(&format!("{base}{extra}"))]);
+        let default = digest("");
+        assert_eq!(
+            default,
+            digest("target = \"/run/secrets/k\"\nmode = 0o400\n")
+        );
+        assert_ne!(default, digest("target = \"/etc/pki/k\"\n"));
+        assert_ne!(default, digest("mode = 0o444\n"));
+        let rotated = secrets_digest(&[script_secret(&base.replace("\"fp\"", "\"fp-2\""))]);
+        assert_ne!(default, rotated);
+    }
+
+    #[test]
+    fn secret_entries_are_checked_without_reading_the_value() {
+        let dir = Path::new("/project");
+        let mut env =
+            script_secret("id = \"k\"\nfingerprint = \"fp\"\nenv = \"EDO_SCRIPT_TEST_UNSET\"\n");
+        env.prepare(dir).unwrap();
+        assert!(matches!(
+            env.resolve(),
+            Err(error::Error::SecretConfig { reason, .. }) if reason.contains("not set")
+        ));
+
+        let mut file = script_secret("id = \"k\"\nfingerprint = \"fp\"\nfile = \"key.pem\"\n");
+        file.prepare(dir).unwrap();
+        assert_eq!(file.file.as_deref(), Some(Path::new("/project/key.pem")));
+        assert_eq!(file.mode(), None);
+
+        for (toml, reason) in [
+            ("file = \"key.pem\"\nmode = 0o444\n", "`mode` only applies"),
+            ("file = \"a\"\nenv = \"B\"\n", "exactly one"),
+            ("", "exactly one"),
+        ] {
+            let mut secret = script_secret(&format!("id = \"k\"\nfingerprint = \"fp\"\n{toml}"));
+            let err = secret.prepare(dir).unwrap_err();
+            assert!(
+                matches!(&err, error::Error::SecretConfig { reason: r, .. } if r.contains(reason)),
+                "{toml:?}: {err}"
+            );
+        }
+        let mut bad_id = script_secret("id = \"a/b\"\nfingerprint = \"fp\"\nenv = \"X\"\n");
+        assert!(bad_id.prepare(dir).is_err());
+    }
+
+    #[test]
+    fn secret_references_must_name_declared_secrets() {
+        let secrets = [
+            script_secret("id = \"k\"\nfingerprint = \"fp\"\nenv = \"X\"\n"),
+            script_secret("id = \"module-signing-key.pem\"\nfingerprint = \"fp\"\nenv = \"Y\"\n"),
+        ];
+        let check = |command: &str| check_secret_references(&[command.to_string()], &secrets);
+        for ok in [
+            "sign --key {{secrets.k}} {{install-root}} {{unset-arg}}",
+            "sign --key {{secrets.[module-signing-key.pem]}}",
+            "{{#if secrets.k}}cat {{secrets.k}}{{/if}}",
+            "{{#each list}}{{../secrets.k}}{{/each}}",
+            "{{#each secrets}}{{@key}}={{this}} {{/each}}",
+            "unbalanced {{#if",
+        ] {
+            assert!(check(ok).is_ok(), "{ok}: {:?}", check(ok));
+        }
+        for (bad, hint) in [
+            (
+                "sign --key {{secrets.module-signing-key.pem}}",
+                "need brackets",
+            ),
+            ("cat {{secrets.kye}}", "no secret \"kye\""),
+            ("cat {{secret.k}}", "did you mean"),
+            ("cat {{secrets}}", "name a secret"),
+            ("cat {{secrets.k.pem}}", "has no fields"),
+            ("{{#if true}}{{secrets.kye}}{{/if}}", "no secret"),
+            ("{{#if true}}{{else}}{{secrets.kye}}{{/if}}", "no secret"),
+            ("{{concat (lookup secrets.kye) x}}", "no secret"),
+        ] {
+            let err = check(bad).expect_err(bad);
+            assert!(
+                matches!(&err, error::Error::SecretReference { reason, .. } if reason.contains(hint)),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
@@ -63,7 +64,13 @@ impl Fixture {
     /// BEFORE the subcommand (see `Args` in `crates/cli/src/main.rs`).
     /// The JSONL event log is disabled so tests leave no extra files behind.
     pub fn edo(&self, args: &[&str]) -> Assert {
+        self.edo_env(&[], args)
+    }
+
+    /// Like [`Fixture::edo`], with extra environment variables for edo.
+    pub fn edo_env(&self, envs: &[(&str, &OsStr)], args: &[&str]) -> Assert {
         let mut c = self.cmd();
+        c.envs(envs.iter().copied());
         c.arg("--storage").arg(&self.storage);
         c.arg("--event-log=none");
         for a in args {
@@ -116,4 +123,47 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// First regular file under `root` whose contents contain `needle`.
+pub fn find_bytes(root: &Path, needle: &[u8]) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file()
+                && std::fs::read(&path)
+                    .is_ok_and(|data| data.windows(needle.len()).any(|w| w == needle))
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// The `config` objects of manifests whose ids start with `<prefix>:`, keyed by id.
+pub fn manifest_configs_by_prefix(
+    storage: &Path,
+    prefix: &str,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    let path = storage.join("storage").join("catalog.json");
+    let raw =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("catalog json");
+    v["manifests"]
+        .as_object()
+        .expect("catalog.manifests is an object")
+        .iter()
+        .filter(|(k, _)| k.starts_with(&format!("{prefix}:")))
+        .map(|(k, m)| (k.clone(), m["config"].clone()))
+        .collect()
 }

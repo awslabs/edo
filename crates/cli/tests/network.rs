@@ -77,6 +77,119 @@ fn run_script_with_mount_in_container() {
     );
 }
 
+const CONTAINER_SECRET: &str = "-----BEGIN TEST KEY-----\n\
+    c2VjcmV0LWxpbmUtb25lLWZvci1lZG8tY29udGFpbmVyLXRlc3Q=\n\
+    c2VjcmV0LWxpbmUtdHdvLWZvci1lZG8tY29udGFpbmVyLXRlc3Q=\n\
+    -----END TEST KEY-----\n";
+
+/// Entries of edo's default secret store, which podman's own use of
+/// `XDG_RUNTIME_DIR` keeps this test from overriding.
+fn secret_store_entries() -> std::collections::BTreeSet<std::ffi::OsString> {
+    let root = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("edo/secrets"),
+        _ => {
+            let uid = std::fs::metadata("/proc/self").unwrap();
+            std::path::PathBuf::from(format!(
+                "/dev/shm/edo-{}/secrets",
+                std::os::unix::fs::MetadataExt::uid(&uid)
+            ))
+        }
+    };
+    std::fs::read_dir(root)
+        .map(|dir| dir.flatten().map(|entry| entry.file_name()).collect())
+        .unwrap_or_default()
+}
+
+/// A secret is readable at `/run/secrets/<id>`, read-only, and never reaches
+/// the log, the workspace, the artifact, or the secret store after the run.
+#[test]
+fn run_script_with_secret_in_container() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    if !container_enabled() {
+        eprintln!("skip: EDO_TEST_CONTAINER not set or no podman/docker on PATH");
+        return;
+    }
+    let fx = copy_from(&net_fixtures_root(), "net_container_secret");
+    let env = [("EDO_TEST_SECRET", std::ffi::OsStr::new(CONTAINER_SECRET))];
+    let key = fx.path.join("net_container_secret").join("key.pem");
+    let before = std::fs::metadata(&key).unwrap();
+    let store_before = secret_store_entries();
+    let needles = || std::iter::once(CONTAINER_SECRET).chain(CONTAINER_SECRET.lines());
+
+    let run = fx.edo_env(&env, &["run", "//net_container_secret/build"]);
+    let output = run.get_output().clone();
+    run.success();
+    // Every edo start wipes the log directory, so check the log first.
+    let logs = fx.storage.join("logs");
+    let log = std::fs::read_dir(&logs)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .starts_with("net_container_secret_build")
+            })
+        })
+        .expect("build log");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("attach-secret"), "{log}");
+    assert!(log.contains("[REDACTED:k]"), "{log}");
+    for needle in needles() {
+        assert!(!log.contains(needle), "{needle:?} leaked into the log");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains(needle),
+            "{needle:?} leaked to stderr"
+        );
+    }
+    fx.edo_env(&env, &["run", "//net_container_secret/privileged"])
+        .success();
+    let out = fx.dir.path().join("out");
+    fx.edo_env(
+        &env,
+        &[
+            "checkout",
+            "//net_container_secret/build",
+            out.to_str().unwrap(),
+        ],
+    )
+    .success();
+
+    let mut sha = std::process::Command::new("sha256sum")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    sha.stdin
+        .take()
+        .unwrap()
+        .write_all(CONTAINER_SECRET.as_bytes())
+        .unwrap();
+    let expected = String::from_utf8(sha.wait_with_output().unwrap().stdout).unwrap();
+    let expected = expected.split_whitespace().next().unwrap();
+    let produced = find_entry(&out, "k.sha256").expect("k.sha256 must exist");
+    assert_eq!(std::fs::read_to_string(produced).unwrap().trim(), expected);
+
+    for needle in needles().filter(|needle| needle.len() > 16) {
+        assert_eq!(
+            find_bytes(fx.dir.path(), needle.as_bytes()),
+            None,
+            "{needle:?} leaked to disk"
+        );
+    }
+    assert_eq!(
+        secret_store_entries(),
+        store_before,
+        "materialized secrets must be removed"
+    );
+
+    let after = std::fs::metadata(&key).unwrap();
+    assert_eq!(after.mode(), before.mode(), "host mode changed");
+    assert_eq!(after.uid(), before.uid(), "host owner changed");
+    assert_eq!(after.gid(), before.gid(), "host group changed");
+}
+
 /// First file, directory, or symlink named `name` anywhere under `root`.
 fn find_entry(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     let mut stack = vec![root.to_path_buf()];

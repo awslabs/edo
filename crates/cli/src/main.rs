@@ -88,17 +88,31 @@ enum Commands {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    // First Ctrl+C cancels; second exits 130 without cleanup.
-    let sigint_token = args.cancellation.clone();
+    // The first SIGINT, SIGTERM or SIGHUP cancels; a second one exits
+    // without cooperative cleanup, removing only this process's secrets.
+    let signal_token = args.cancellation.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_err() {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
             return;
-        }
-        sigint_token.cancel();
-        if tokio::signal::ctrl_c().await.is_ok() {
-            LogManager::shutdown();
-            std::process::exit(130);
-        }
+        };
+        let mut next = async || {
+            tokio::select! {
+                _ = int.recv() => 130,
+                _ = term.recv() => 143,
+                _ = hup.recv() => 129,
+            }
+        };
+        next().await;
+        signal_token.cancel();
+        let code = next().await;
+        edo::environment::SecretStore::new().remove_own();
+        LogManager::shutdown();
+        std::process::exit(code);
     });
 
     let grace = if matches!(args.command, Commands::Run(_)) {
@@ -116,6 +130,8 @@ async fn main() -> Result<()> {
         }
     };
     let result = run_cancellable(command, &args.cancellation, grace).await;
+    // The command finished or was dropped; remove what a cancelled build left.
+    edo::environment::SecretStore::new().remove_own();
     LogManager::shutdown();
     result
 }

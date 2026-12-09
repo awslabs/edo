@@ -105,12 +105,17 @@ mod attachment;
 pub mod error;
 mod farm;
 mod helpers;
+mod secret;
 mod vfs;
 
 pub use attachment::{Attachment, Mount, validate_mounts};
 pub use error::EnvironmentError;
 pub use farm::*;
 pub use helpers::{shell_quote, shell_quote_path};
+pub use secret::{
+    DEFAULT_SECRET_DIR, DEFAULT_SECRET_MODE, MaterializedSecret, Secret, SecretPolicy,
+    SecretSource, SecretStore,
+};
 pub use vfs::*;
 
 /// Convenience result alias for fallible environment operations.

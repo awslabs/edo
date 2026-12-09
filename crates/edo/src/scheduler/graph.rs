@@ -19,6 +19,7 @@ use tracing::Instrument;
 use super::{Result, error, node::Node};
 use crate::{
     context::{Addr, Context, Handle, IdCache},
+    environment::{Attachment, Secret},
     log::TaskStatus,
     storage::{Artifact, Id},
     transform::Transform,
@@ -725,7 +726,20 @@ async fn drive_transform_lifecycle(
     logf.set_subject("attach");
     enter_phase(task_id, reached, phase::ATTACH);
     let attachments = transform.attachments(ctx).await?;
-    environment.attach(&logf, &attachments).await?;
+    let secrets: Vec<Secret> = attachments
+        .iter()
+        .filter_map(|attachment| match attachment {
+            Attachment::Secret(secret) => Some(secret.clone()),
+            _ => None,
+        })
+        .collect();
+    // Redact before anything else can log a secret value.
+    logf.set_redactions(&secrets);
+    let secret_ids: Vec<String> = secrets.iter().map(|secret| secret.id.clone()).collect();
+    drop(secrets);
+    let attached = environment.attach(&logf, &attachments).await;
+    drop(attachments);
+    attached?;
     ensure_not_cancelled(token)?;
 
     logf.set_subject("spinup environment");
@@ -742,9 +756,10 @@ async fn drive_transform_lifecycle(
         ensure_not_cancelled(token)?;
         logf.set_subject("execution");
         enter_phase(task_id, reached, phase::EXECUTE);
-        super::execute::execute(&logf, ctx, addr, transform, &environment).await
+        super::execute::execute(&logf, ctx, addr, id, transform, &environment, &secret_ids).await
     }
     .await;
+    logf.drain_pumps(super::LOG_DRAIN_TIMEOUT);
 
     // Teardown failures must not replace the build outcome.
     logf.set_subject("spindown environment");

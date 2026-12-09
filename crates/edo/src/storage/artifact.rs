@@ -287,6 +287,19 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[builder(into, default = BTreeMap::new())]
     path_hints: BTreeMap<Digest, PathBuf>,
+    /// Set by the scheduler when the producing transform declared secrets.
+    /// Such artifacts are not uploaded to remote caches unless allowed.
+    #[serde(
+        rename = "built-with-secrets",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    #[builder(default)]
+    built_with_secrets: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 macro_rules! handle {
@@ -307,6 +320,15 @@ impl Config {
     handle!(requires, requires_mut, requires, Requires);
     handle!(provides, provides_mut, provides, BTreeSet<String>);
     handle!(path_hints, path_hints_mut, path_hints, BTreeMap<Digest, PathBuf>);
+
+    /// Whether the producing transform declared secrets.
+    pub fn built_with_secrets(&self) -> bool {
+        self.built_with_secrets
+    }
+
+    pub fn set_built_with_secrets(&mut self, value: bool) {
+        self.built_with_secrets = value;
+    }
 
     /// Look up the staging path hint for `digest`, if one was recorded.
     pub fn path_hint_for(&self, digest: &Digest) -> Option<&PathBuf> {

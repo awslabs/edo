@@ -35,6 +35,7 @@ use snafu::ResultExt;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
 use tokio::task::JoinError;
 use tracing::Instrument;
@@ -48,7 +49,15 @@ use tracing::Instrument;
 pub struct Storage {
     // Serialize cache configuration changes across tasks.
     inner: Arc<RwLock<Inner>>,
+    // `storage.allow-secret-built-artifacts`: upload artifacts built with
+    // secrets to the build and output caches.
+    allow_secret_built: Arc<AtomicBool>,
+    // Ids whose artifacts are built with secrets; marked whenever saved.
+    secret_built: Arc<dashmap::DashSet<Id>>,
 }
+
+/// Config key that allows uploading artifacts built with secrets.
+pub const ALLOW_SECRET_BUILT_KEY: &str = "allow-secret-built-artifacts";
 
 struct Inner {
     // Local artifact and blob cache: //edo-local-cache.
@@ -276,8 +285,12 @@ impl Inner {
     }
 
     // upload a build artifact if it exists
-    async fn upload_build(&self, id: &Id) -> StorageResult<()> {
+    async fn upload_build(&self, id: &Id, allow_secret_built: bool) -> StorageResult<()> {
         if let Some(build) = self.build.as_ref() {
+            let artifact = self.local.open(id).await?;
+            if !may_upload(&artifact, allow_secret_built, "build-cache") {
+                return Ok(());
+            }
             crate::ui_info!(
                 subsystem = "storage",
                 component = "build-cache",
@@ -285,16 +298,18 @@ impl Inner {
                 id = id;
                 "build cache detected, uploading"
             );
-            let artifact = self.local.open(id).await?;
             self.upload(&artifact, build).await?;
         }
         Ok(())
     }
 
     // upload an output artifact if registered to
-    #[allow(dead_code)]
-    async fn upload_output(&self, id: &Id) -> StorageResult<()> {
+    async fn upload_output(&self, id: &Id, allow_secret_built: bool) -> StorageResult<()> {
         if let Some(output) = self.output.as_ref() {
+            let artifact = self.local.open(id).await?;
+            if !may_upload(&artifact, allow_secret_built, "output-cache") {
+                return Ok(());
+            }
             crate::ui_info!(
                 subsystem = "storage",
                 component = "output-cache",
@@ -302,7 +317,6 @@ impl Inner {
                 id = id;
                 "output cache detected, uploading"
             );
-            let artifact = self.local.open(id).await?;
             self.upload(&artifact, output).await?;
         }
         Ok(())
@@ -338,7 +352,19 @@ impl Storage {
     pub async fn init(backend: &Backend) -> StorageResult<Self> {
         Ok(Self {
             inner: Arc::new(RwLock::new(Inner::init(backend.clone()).await?)),
+            allow_secret_built: Arc::new(AtomicBool::new(false)),
+            secret_built: Arc::new(dashmap::DashSet::new()),
         })
+    }
+
+    /// Allow uploading artifacts built with secrets to the build and output
+    /// caches (`[storage] allow-secret-built-artifacts`).
+    pub fn set_allow_secret_built_artifacts(&self, allow: bool) {
+        self.allow_secret_built.store(allow, Ordering::SeqCst);
+    }
+
+    fn allow_secret_built(&self) -> bool {
+        self.allow_secret_built.load(Ordering::SeqCst)
     }
 
     /// Add a new source cache to the end of the priority list
@@ -414,9 +440,22 @@ impl Storage {
             .await
     }
 
-    /// Finish creation of a new local artifact
+    /// Finish creation of a new local artifact. Ids registered with
+    /// [`Storage::mark_built_with_secrets`] are saved marked.
     pub async fn safe_save(&self, artifact: &Artifact) -> StorageResult<()> {
+        let id = artifact.config().id();
+        if !artifact.config().built_with_secrets() && self.secret_built.contains(id) {
+            let mut marked = artifact.clone();
+            marked.config_mut().set_built_with_secrets(true);
+            return self.inner.read().await.safe_save(&marked).await;
+        }
         self.inner.read().await.safe_save(artifact).await
+    }
+
+    /// Saves the artifact for `id` marked `built-with-secrets` from now on,
+    /// so no unmarked copy ever exists, even if the build is interrupted.
+    pub fn mark_built_with_secrets(&self, id: &Id) {
+        self.secret_built.insert(id.clone());
     }
 
     /// Fetches and opens a source locally; may access networked caches.
@@ -435,8 +474,18 @@ impl Storage {
     }
 
     /// Upload a build artifact if we have a build cache
+    /// Artifacts built with secrets are skipped with a warning unless allowed
+    /// by [`Storage::set_allow_secret_built_artifacts`].
     pub async fn upload_build(&self, id: &Id) -> StorageResult<()> {
-        self.inner.read().await.upload_build(id).await
+        let allow = self.allow_secret_built();
+        self.inner.read().await.upload_build(id, allow).await
+    }
+
+    /// Upload an artifact to the output cache if one is registered. Artifacts
+    /// built with secrets are skipped with a warning unless allowed.
+    pub async fn upload_output(&self, id: &Id) -> StorageResult<()> {
+        let allow = self.allow_secret_built();
+        self.inner.read().await.upload_output(id, allow).await
     }
 
     /// Prune the local cache of all artifacts sharing a prefix with `id` except `id` itself.
@@ -458,6 +507,21 @@ impl Storage {
     pub async fn drop_local_matching(&self, id: &Id) -> StorageResult<()> {
         self.inner.read().await.drop_local_matching(id).await
     }
+}
+
+/// Whether `artifact` may go to the remote `cache`; warns when it may not.
+fn may_upload(artifact: &Artifact, allow_secret_built: bool, cache: &str) -> bool {
+    if !artifact.config().built_with_secrets() || allow_secret_built {
+        return true;
+    }
+    crate::ui_warn!(
+        subsystem = "storage",
+        component = cache,
+        op = "upload",
+        id = artifact.config().id();
+        "not uploading an artifact built with secrets to the {cache}; set `[storage] {ALLOW_SECRET_BUILT_KEY} = true` to allow it"
+    );
+    false
 }
 
 /// Copies `layer` between backends, hashing with the layer's own algorithm so
@@ -606,6 +670,97 @@ mod tests {
             let layer = &artifact.layers()[0];
             assert_eq!(read_all(&remote, layer).await, PAYLOAD, "{algorithm}");
         }
+    }
+
+    #[tokio::test]
+    async fn upload_gate_skips_secret_built_artifacts_unless_allowed() {
+        let dirs = [(); 3].map(|_| TempDir::new().unwrap());
+        let local = backend(dirs[0].path()).await;
+        let build = backend(dirs[1].path()).await;
+        let output = backend(dirs[2].path()).await;
+        let storage = Storage::init(&local).await.unwrap();
+        storage.set_build(&build).await;
+        storage.set_output(&output).await;
+        let mut artifact = seed(&local, &Algorithm::Blake3).await;
+        artifact.config_mut().set_built_with_secrets(true);
+        storage.safe_save(&artifact).await.unwrap();
+        let id = artifact.config().id();
+
+        storage.upload_build(id).await.unwrap();
+        storage.upload_output(id).await.unwrap();
+        assert!(storage.has_local(id).await.unwrap(), "local save is kept");
+        assert!(
+            storage
+                .safe_open(id)
+                .await
+                .unwrap()
+                .config()
+                .built_with_secrets()
+        );
+        assert!(
+            !build.has(id).await.unwrap(),
+            "build upload must be skipped"
+        );
+        assert!(
+            !output.has(id).await.unwrap(),
+            "output upload must be skipped"
+        );
+
+        storage.set_allow_secret_built_artifacts(true);
+        storage.upload_build(id).await.unwrap();
+        storage.upload_output(id).await.unwrap();
+        assert!(build.open(id).await.unwrap().config().built_with_secrets());
+        assert!(output.has(id).await.unwrap());
+    }
+
+    /// A marked id is never saved unmarked, so an interrupted build can't
+    /// leave an unmarked artifact behind.
+    #[tokio::test]
+    async fn marked_ids_are_saved_built_with_secrets() {
+        let (local_dir, remote_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let local = backend(local_dir.path()).await;
+        let remote = backend(remote_dir.path()).await;
+        let storage = Storage::init(&local).await.unwrap();
+        storage.set_build(&remote).await;
+        let artifact = seed(&local, &Algorithm::Blake3).await;
+        let id = artifact.config().id();
+        storage.mark_built_with_secrets(id);
+        storage.safe_save(&artifact).await.unwrap();
+        assert!(
+            storage
+                .safe_open(id)
+                .await
+                .unwrap()
+                .config()
+                .built_with_secrets()
+        );
+        storage.upload_build(id).await.unwrap();
+        assert!(
+            !remote.has(id).await.unwrap(),
+            "build upload must be skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn unflagged_artifacts_upload_and_serialize_without_the_key() {
+        let (local_dir, remote_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let local = backend(local_dir.path()).await;
+        let remote = backend(remote_dir.path()).await;
+        let storage = Storage::init(&local).await.unwrap();
+        storage.set_build(&remote).await;
+        let artifact = seed(&local, &Algorithm::Blake3).await;
+        storage.upload_build(artifact.config().id()).await.unwrap();
+        assert!(remote.has(artifact.config().id()).await.unwrap());
+
+        let json = serde_json::to_value(artifact.config()).unwrap();
+        assert!(json.get("built-with-secrets").is_none(), "{json}");
+        let round: Config = serde_json::from_value(json).unwrap();
+        assert!(!round.built_with_secrets());
+
+        let mut flagged = artifact.config().clone();
+        flagged.set_built_with_secrets(true);
+        let json = serde_json::to_value(&flagged).unwrap();
+        assert_eq!(json["built-with-secrets"], serde_json::json!(true));
     }
 
     #[tokio::test]

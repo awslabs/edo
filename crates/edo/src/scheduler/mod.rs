@@ -57,6 +57,9 @@ use tokio::fs::create_dir_all;
 use super::context::Context;
 use crate::context::{Addr, Config};
 
+/// How long the scheduler waits for a log's redaction pumps to finish.
+const LOG_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Error types for the scheduler subsystem.
 pub mod error;
 /// Interactive transform executor with error recovery.

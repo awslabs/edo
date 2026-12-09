@@ -213,3 +213,69 @@ fn run_local_source_out_change_invalidates_manifest() {
     all_hints.sort();
     assert_eq!(all_hints, vec![".".to_string(), "sub".to_string()]);
 }
+
+/// A tmpfs runtime directory for edo's secret store, isolated per test.
+fn runtime_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("edo-cli-test")
+        .tempdir_in("/dev/shm")
+        .unwrap()
+}
+
+/// A secret's fingerprint, not its bytes, feeds the unique id.
+#[test]
+fn secret_fingerprint_not_value_determines_the_unique_id() {
+    let fx = copy_from(&error_fixtures_root(), "local_secret");
+    let xdg = runtime_dir();
+    let run = |value: &str| {
+        fx.edo_env(
+            &[
+                ("EDO_TEST_SECRET", value.as_ref()),
+                ("XDG_RUNTIME_DIR", xdg.path().as_os_str()),
+            ],
+            &["run", "//local_secret/allowed"],
+        )
+        .success();
+        manifest_configs_by_prefix(&fx.storage, "local_secret_allowed")
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+
+    let first = run("first-secret-value");
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        run("rotated-secret-bytes"),
+        first,
+        "bytes must not change the id"
+    );
+
+    let toml = fx.path.join("local_secret").join("edo.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, text.replace("\"fp-1\"", "\"fp-2\"")).unwrap();
+    let rotated = run("rotated-secret-bytes");
+    assert_eq!(rotated.len(), 2, "a new fingerprint must change the id");
+}
+
+/// Startup removes secret directories left behind by dead edo processes.
+#[test]
+fn startup_sweeps_stale_secret_directories() {
+    let fx = copy_fixture("hello_local");
+    let xdg = runtime_dir();
+    let store = xdg.path().join("edo").join("secrets");
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let stale = store.join(format!("{dead}.x"));
+    let live = store.join(format!("{}.x", std::process::id()));
+    for dir in [&stale, &live] {
+        // The store only trusts directories no one else can write.
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(dir)
+            .unwrap();
+        std::fs::write(dir.join("k"), b"stale").unwrap();
+    }
+    fx.edo_env(&[("XDG_RUNTIME_DIR", xdg.path().as_os_str())], &["list"])
+        .success();
+    assert!(!stale.exists(), "stale secret directory must be swept");
+    assert!(live.exists(), "a live process's directory must be kept");
+}

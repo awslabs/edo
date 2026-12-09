@@ -2,6 +2,7 @@
 
 use super::EnvResult;
 use super::error;
+use super::secret::Secret;
 use snafu::ensure;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,6 +21,8 @@ pub struct Mount {
 pub enum Attachment {
     /// Mount a host path read-only at a fixed target path.
     Mount(Mount),
+    /// Make a secret available read-only at [`Secret::target`].
+    Secret(Secret),
 }
 
 fn check_path(path: &Path) -> EnvResult<()> {

@@ -47,6 +47,10 @@ pub trait Transform {
     }
     /// Host resources to attach to the environment before it is started.
     /// They are not hashed automatically; fold them into [`Self::get_unique_id`].
+    /// For an [`Attachment::Secret`] feed only
+    /// [`Secret::identity`](crate::environment::Secret::identity), never the
+    /// value. Declaring any secret marks the produced artifact
+    /// `built-with-secrets`, which keeps it out of remote caches by default.
     async fn attachments(&self, _ctx: &Handle) -> TransformResult<Vec<Attachment>> {
         Ok(Vec::new())
     }

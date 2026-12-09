@@ -1,0 +1,39 @@
+schema-version = "1"
+
+[vendor.public-ecr]
+kind = "image"
+uri  = "public.ecr.aws/docker/library"
+
+[requires.gcc]
+kind = "image"
+at   = "=14.3.0"
+
+[environment.gcc]
+kind   = "container"
+source = ["//net_container_secret/gcc"]
+
+[transform.build]
+kind        = "script"
+environment = "//net_container_secret/gcc"
+secrets     = [{ id = "k", fingerprint = "fp-1", env = "EDO_TEST_SECRET" }]
+commands    = [
+  "set -e",
+  "sha256sum /run/secrets/k | cut -d' ' -f1 > {{install-root}}/k.sha256",
+  # Print the value and one of its lines so the log redaction is exercised.
+  "cat /run/secrets/k",
+  "sed -n 2p /run/secrets/k",
+  "if sh -c 'echo x > /run/secrets/k' 2>/dev/null; then echo 'secret is writable' >&2; exit 1; fi",
+]
+
+[transform.privileged]
+kind        = "script"
+environment = "//net_container_secret/gcc"
+privileged  = true
+secrets     = [{ id = "key.pem", fingerprint = "fp-file", file = "net_container_secret/key.pem" }]
+commands    = [
+  "set -e",
+  "test -r /run/secrets/key.pem",
+  "chown 1:1 /run/secrets/key.pem 2>/dev/null || true",
+  "chmod 000 /run/secrets/key.pem 2>/dev/null || true",
+  "echo ok > {{install-root}}/ok",
+]

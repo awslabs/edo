@@ -356,8 +356,8 @@ A transform can mount host paths **read-only** into its environment without
 copying them into the workspace.
 
 - **API**: `Transform::attachments(ctx)` (default: none) returns
-  `Vec<Attachment>`; `Attachment::Mount(Mount { source, target })` is the only
-  variant. The scheduler always calls `Environment::attach(log, &attachments)`
+  `Vec<Attachment>`: `Attachment::Mount(Mount { source, target })` or
+  `Attachment::Secret` (§5.3.2). The scheduler always calls `Environment::attach(log, &attachments)`
   between `setup()` and `up()` (phase `attach`). The default `attach` fails
   with `AttachmentsUnsupported` for non-empty input so an environment without
   support fails loudly.
@@ -398,6 +398,147 @@ copying them into the workspace.
   ```toml
   mounts = [{ source = "/opt/toolchain", target = "/opt/toolchain", fingerprint = "gcc-14.3.0-r2" }]
   ```
+
+#### 5.3.2 Secrets
+
+A transform can declare named secrets (signing keys, certificates). Each one
+appears as a read-only file at a fixed path inside the environment for the
+lifetime of that environment only.
+
+**Threat model.** Environment variables and the workspace leak: env vars are
+passed as `--env K=V` on logged `run`/`exec` command lines and are visible in
+the host process table; anything in the workspace lives on the host disk, can
+be captured into artifacts, and is visible in failure shells. Secrets
+therefore never travel through either. edo protects against the secret
+reaching the workspace, artifacts, logs, command lines, environment variables
+and the unique id. It does **not** protect against a build script that copies
+the secret into its output or prints it in a form the log redaction does not
+recognize, nor against other processes of the same host user. The `local`
+environment provides no isolation at all.
+
+- **API**: `Attachment::Secret(Secret { id, source, target, mode, fingerprint })`.
+  `id` matches `[A-Za-z0-9._-]+`; `target` defaults to `/run/secrets/<id>`.
+  `source` is `SecretSource::File(path)` (a host file, mounted directly, never
+  copied) or `SecretSource::Bytes(Zeroizing<Vec<u8>>)` (an in-memory value).
+  `Debug` never prints the bytes; errors carry only the id and target.
+- **Materialization** (`Bytes` only): the value is written to
+  `$XDG_RUNTIME_DIR/edo/secrets/<pid>.<random>/<id>` (or
+  `/dev/shm/edo-<uid>/secrets/...` without `XDG_RUNTIME_DIR`), in a `0700`
+  directory with the requested `mode` (default `0400`). The store must be on
+  tmpfs or ramfs unless `allow-disk-backed` is set. The store root and its
+  parent (`edo` or `edo-<uid>`) must be real directories (not symlinks) owned
+  by the current user and not writable by group or others; otherwise edo
+  neither writes nor sweeps there, so another user cannot redirect either.
+  The file is removed by `down()`, `clean()`, and a drop guard (covering
+  cancellation). The first SIGINT, SIGTERM or SIGHUP cancels the build
+  cooperatively; a second one exits at once after removing this process's
+  `<pid>.*` directories. Each edo run also sweeps `<pid>.*` directories of
+  processes that no longer exist (e.g. after SIGKILL).
+- **Mode**: `mode` applies to `Bytes` secrets only. A `File` secret is mounted
+  with its host mode and owner. Either way the file is owned by the host user
+  running edo, which rootless podman maps to container root and a rootful
+  runtime keeps as that uid. So the default `0400` is unreadable by a non-root
+  container `user` (e.g. `builder`) with **either** source, unless its uid
+  happens to match on a rootful runtime. Set `mode = 0o444` on a `Bytes`
+  secret (for a `File` secret, make the host file world-readable); note that
+  this makes the secret readable by every user in the container. When
+  unprivileged commands don't run as container root, `up` checks each secret
+  with `test -r` as that user and fails with `SecretUnreadable`, naming the id
+  and the fix, instead of letting the build fail later.
+- **Container**: every secret becomes a `--mount type=bind,...,readonly` of
+  the source or materialized file at `target`. Targets are validated together
+  with host mounts, so they must be absolute, outside home and `/tmp`, and not
+  equal to or nested with any other attachment. The privileged-command
+  `chown` only covers home, so it never touches secrets. Podman's
+  `mounts.conf` (Fedora/RHEL) may bind `/usr/share/rhel/secrets` at
+  `/run/secrets`. edo's per-file binds are mounted on top of it, but this is
+  unverified on such hosts; `run_script_with_secret_in_container` checks it.
+  If `rm -f` fails in `down()`, the container stays tracked as running so a
+  later `down()` retries, and edo warns which secret ids remain readable
+  inside it.
+- **Local**: `attach` fails with `SecretsUnsupported` unless the farm sets
+  `allow-secrets = true`; then `expand(target)` resolves to the host file.
+  Nothing is isolated, and the host path is per run, so scripts must use
+  `{{secrets.<id>}}` rather than the target. The auto-registered `//default`
+  never accepts secrets.
+- **Logging**: `attach-secret` records `<id> -> <target>`, plus the host path
+  of a `File` source; bytes are never logged. For `Bytes` secrets of 8 bytes
+  to 64 KiB (trimmed) the transform's log replaces the exact value, and each
+  trimmed line longer than 16 bytes (e.g. the body lines of a PEM), with
+  `[REDACTED:<id>]`. Shorter values are not redacted, with a warning: a PIN
+  like `1234` would match timestamps and paths all over the log, and the
+  replacements would reveal it. Do not rely on redaction for such values.
+  This covers child process output too. Redaction is defense in depth and
+  best-effort: encoded, transformed or partial values are not caught. The
+  redactor zeroizes its own pattern list, but its matching automaton keeps
+  plain copies that stay in freed heap memory; process memory is out of
+  scope (same-user processes are outside the threat model).
+- **Failure shell**: secrets stay mounted while a failure shell is open; edo
+  prints `edo: secrets mounted in this shell: <ids>` before opening it.
+- **Remote caches**: the scheduler marks the artifact of a transform that
+  declared any secret, or that depends on a marked artifact, with
+  `built-with-secrets: true`, so the mark follows signed output into
+  `compose`/image transforms built from it. The mark is decided before the
+  transform runs and applied by storage when the artifact is first saved, so
+  an interrupted build never leaves an unmarked artifact; if a dependency's
+  mark can't be read, the artifact counts as marked. Storage then skips the
+  upload to `//edo-build-cache` and `//edo-output-cache` with a warning
+  unless `allow-secret-built-artifacts` is set. The local cache is unaffected.
+
+**Transform author checklist.**
+
+1. Feed every `Secret::identity()` (`"<id>:<fingerprint>"`), the `target`
+   and, for `Bytes`, the `mode` into `get_unique_id`, so rotating to a
+   different key or changing what the build sees changes the artifact id.
+   Never hash the bytes or the host path.
+2. Read secret values in `attachments()`, not when the transform is
+   constructed: every transform is constructed for every command, so a
+   value read early breaks `list` and unrelated builds where it is missing.
+   An edo-process environment variable holding a value must be registered
+   with `edo::util::scrub_env` at construction, before any child starts.
+3. Never echo, copy or embed secret values in outputs or logs.
+4. Use `Bytes` when you need a specific `mode`; `File` keeps the host mode.
+
+**Configuration keys.** The project `[environment]` table only holds
+environment elements (`[environment.secrets]` in `edo.toml` would declare an
+environment named `secrets`), so policy keys live in the user config or in
+the project's free-form `[config]` table:
+
+| Key | User config (`~/.config/edo.toml`) | Project `edo.toml` |
+|---|---|---|
+| Allow a disk-backed secret store | `[environment.secrets] allow-disk-backed = true` | `[config.environment.secrets] allow-disk-backed = true` |
+| Upload secret-built artifacts | `[storage] allow-secret-built-artifacts = true` | `[config.storage] allow-secret-built-artifacts = true` |
+| Accept secrets on a local farm | — | `allow-secrets = true` on the `kind = "local"` environment |
+
+A project `[config]` key replaces the user config's top-level table of the
+same name (`environment` or `storage`) rather than merging into it.
+
+**Script transforms** accept a `secrets` list. Each entry has `id` and
+`fingerprint`, exactly one of `file` (a host file; relative paths resolve
+against the project directory) or `env` (an environment variable of the edo
+process, removed from every child process edo starts and never forwarded
+into the environment), and optional `target` and `mode` (`env` only; `mode`
+with `file` is a configuration error). Values are read only when the
+transform attaches its environment, so a missing file or variable fails
+that transform, with an error naming the id only, and nothing else. The
+sorted identities, targets and modes feed the script's id, never the value.
+Commands can use `{{secrets.<id>}}` for the path the secret is readable at
+(the target in a container, the host file in an allow-secrets local
+environment); write `{{secrets.[<id>]}}` when the id contains a `.`.
+Templates are otherwise not strict, but `secrets.` (and `secret.`)
+references are checked when the transform is loaded: one that doesn't name
+a declared id is an error rather than rendering as an empty string:
+
+```toml
+[transform.kernel]
+kind        = "script"
+environment = "//project/container-env"
+secrets     = [
+  { id = "module-signing-key.pem", fingerprint = "sha256:1f0c...", env = "MODULE_SIGNING_KEY" },
+  { id = "db.crt", fingerprint = "sha256:9a7e...", file = "keys/db.crt", target = "/etc/pki/db.crt" },
+]
+commands    = ["sign-modules --key {{secrets.[module-signing-key.pem]}}"]
+```
 
 ### 5.4 Note on sandboxing backends
 
