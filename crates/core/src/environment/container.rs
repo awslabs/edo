@@ -17,7 +17,8 @@ use which::which;
 use edo::{
     context::{Addr, Context, Element, FromElement, Log},
     environment::{
-        Attachment, EnvResult, Environment, EnvironmentImpl, FarmImpl, Mount,
+        Attachment, EnvResult, Environment, EnvironmentImpl, FarmImpl, MaterializedSecret, Mount,
+        SecretPolicy, SecretSource, SecretStore,
         error::{AttachAfterUpSnafu, AttachmentsUnsupportedSnafu},
         validate_mounts,
     },
@@ -122,9 +123,13 @@ async fn runtime_is_rootful(runtime: &str, cli: &Path) -> bool {
 
 /// Run `<cli> info --format <format>`, returning its trimmed stdout on success.
 async fn probe_info(cli: &Path, format: &str) -> Option<String> {
+    let mut command = tokio::process::Command::new(cli);
+    for name in edo::util::scrubbed_env() {
+        command.env_remove(name);
+    }
     let output = tokio::time::timeout(
         RUNTIME_PROBE_TIMEOUT,
-        tokio::process::Command::new(cli)
+        command
             .args(["info", "--format", format])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -232,6 +237,7 @@ pub struct ContainerFarm {
     config: ContainerConfig,
     options: ContainerOptions,
     source: Source,
+    secret_policy: SecretPolicy,
 }
 
 #[async_trait]
@@ -260,6 +266,7 @@ impl FromElement for ContainerFarm {
             config,
             options,
             source,
+            secret_policy: SecretPolicy::from_config(ctx.config()),
         })
     }
 }
@@ -427,6 +434,10 @@ impl FarmImpl for ContainerFarm {
             env: DashMap::new(),
             mounts: Mutex::new(Vec::new()),
             sealed: AtomicBool::new(false),
+            secret_policy: self.secret_policy,
+            secret_store: SecretStore::new(),
+            materialized: Mutex::new(Vec::new()),
+            secrets: Mutex::new(Vec::new()),
         }))
     }
 }
@@ -444,12 +455,87 @@ pub struct Container {
     mounts: Mutex<Vec<Mount>>,
     /// Set by `up` before it snapshots `mounts`; `attach` checks it under the lock.
     sealed: AtomicBool,
+    secret_policy: SecretPolicy,
+    secret_store: SecretStore,
+    /// In-memory secrets written to `secret_store`, bind-mounted through
+    /// `mounts`. Removed by `down`, `clean`, or on drop.
+    materialized: Mutex<Vec<MaterializedSecret>>,
+    /// Every attached secret: checked for readability by `up`, and named
+    /// when a container outlives `down`.
+    secrets: Mutex<Vec<AttachedSecret>>,
+}
+
+/// What `up` and `down` need to know about an attached secret.
+struct AttachedSecret {
+    id: String,
+    target: PathBuf,
+    /// From a host file, which keeps its host owner and mode.
+    file: bool,
 }
 
 unsafe impl Send for Container {}
 unsafe impl Sync for Container {}
 
 impl Container {
+    /// Removes materialized secret files. Their mounts stay listed so a
+    /// restarted container fails loudly instead of running without them.
+    fn remove_secrets(&self) {
+        for mut secret in self.materialized.lock().drain(..) {
+            if let Err(e) = secret.remove() {
+                warn!(
+                    subsystem = "environment",
+                    component = "container",
+                    "failed to remove a materialized secret: {e}"
+                );
+            }
+        }
+    }
+
+    /// Fails when unprivileged commands can't read an attached secret. A
+    /// secret is owned by the host user, which a rootless runtime maps to
+    /// container root and a rootful one keeps as is, so a non-root container
+    /// user can't read the default `0o400` unless its uid matches. Container
+    /// root can read every secret, so it is not probed.
+    fn check_secrets_readable(&self, log: &Log) -> EnvResult<()> {
+        let user_args = self.user_args(false)?;
+        if user_args == ["-u", "0:0"] {
+            return Ok(());
+        }
+        let user = match user_args.get(1) {
+            Some(ids) if user_args[0] == "-u" => ids.clone(),
+            _ => self.user.clone(),
+        };
+        let cli = &self.config.cli;
+        for secret in self.secrets.lock().iter() {
+            let mut args = vec!["exec".to_string()];
+            args.extend(user_args.iter().cloned());
+            args.extend([
+                self.name.clone(),
+                "test".into(),
+                "-r".into(),
+                secret.target.display().to_string(),
+            ]);
+            record!(log, "check-secret", "{:?} {}", cli, args.join(" "));
+            let readable = edo::util::cmd_noinput(".", log, cli, args, &from_dash(&self.env))
+                .context(error::RuntimeSnafu)?;
+            let hint = if secret.file {
+                "a `file` secret keeps its host owner and mode; make the host file readable by that user, or use an `env` secret with `mode = 0o444`, which makes it readable by every user in the container"
+            } else {
+                "set the secret's `mode`, e.g. `mode = 0o444`, which makes it readable by every user in the container"
+            };
+            ensure!(
+                readable,
+                error::SecretUnreadableSnafu {
+                    id: secret.id.clone(),
+                    target: secret.target.clone(),
+                    user: user.clone(),
+                    hint,
+                }
+            );
+        }
+        Ok(())
+    }
+
     /// Whether unprivileged commands run as the host user instead of root.
     fn maps_host_user(&self) -> bool {
         self.user == "root" && self.config.map_host_user.unwrap_or(false)
@@ -675,19 +761,45 @@ impl EnvironmentImpl for Container {
         Ok(())
     }
 
+    /// Mounts and secrets become read-only bind mounts. In-memory secrets are
+    /// first written to the private secret store; all targets are validated
+    /// together, so a secret can't nest with a mount, home or `/tmp`.
     async fn attach(&self, log: &Log, attachments: &[Attachment]) -> EnvResult<()> {
-        let new = attachments
-            .iter()
-            .map(|attachment| match attachment {
-                Attachment::Mount(mount) => Ok(mount.clone()),
-                _ => AttachmentsUnsupportedSnafu.fail(),
-            })
-            .collect::<EnvResult<Vec<Mount>>>()?;
+        let mut new = Vec::new();
+        let mut secrets = Vec::new();
+        for attachment in attachments {
+            match attachment {
+                Attachment::Mount(mount) => new.push(mount.clone()),
+                Attachment::Secret(secret) => {
+                    secret.validate()?;
+                    secrets.push(secret);
+                }
+                _ => return AttachmentsUnsupportedSnafu.fail(),
+            }
+        }
+        let plain = new.len();
         let mut mounts = self.mounts.lock();
         ensure!(!self.sealed.load(Ordering::SeqCst), AttachAfterUpSnafu);
+        // Dropped, and so removed, if validation fails.
+        let mut materialized = Vec::new();
+        for secret in &secrets {
+            let source = match &secret.source {
+                SecretSource::File(path) => path.clone(),
+                SecretSource::Bytes(_) => {
+                    let file = self.secret_store.materialize(secret, &self.secret_policy)?;
+                    let path = file.path().to_path_buf();
+                    materialized.push(file);
+                    path
+                }
+            };
+            new.push(Mount {
+                source,
+                target: secret.target(),
+            });
+        }
         let home = self.home();
         validate_mounts(&mounts, &new, &[Path::new(&home), Path::new("/tmp")])?;
-        for mount in &new {
+        for mount in &new[..plain] {
             record!(
                 log,
                 "attach",
@@ -696,7 +808,34 @@ impl EnvironmentImpl for Container {
                 mount.target
             );
         }
+        for (secret, mount) in secrets.iter().zip(&new[plain..]) {
+            if let SecretSource::File(path) = &secret.source {
+                record!(
+                    log,
+                    "attach-secret",
+                    "{} -> {:?} (ro, from {path:?})",
+                    secret.id,
+                    mount.target
+                );
+            } else {
+                record!(
+                    log,
+                    "attach-secret",
+                    "{} -> {:?} (ro)",
+                    secret.id,
+                    mount.target
+                );
+            }
+        }
         mounts.extend(new);
+        self.materialized.lock().extend(materialized);
+        self.secrets
+            .lock()
+            .extend(secrets.iter().map(|secret| AttachedSecret {
+                id: secret.id.clone(),
+                target: secret.target(),
+                file: matches!(secret.source, SecretSource::File(_)),
+            }));
         Ok(())
     }
 
@@ -718,11 +857,17 @@ impl EnvironmentImpl for Container {
             error::LaunchFailedSnafu
         );
         self.running.store(true, Ordering::SeqCst);
+        // `up` failing skips teardown, so take the container down here.
+        if let Err(e) = self.check_secrets_readable(log) {
+            let _ = self.down(log).await;
+            return Err(e);
+        }
         Ok(())
     }
 
     async fn down(&self, log: &Log) -> EnvResult<()> {
         if !self.running.load(Ordering::SeqCst) {
+            self.remove_secrets();
             return Ok(());
         }
         let cli = &self.config.cli;
@@ -734,8 +879,27 @@ impl EnvironmentImpl for Container {
             ["rm", "-f", self.name.as_str()],
             &from_dash(&self.env),
         );
-        self.running.store(false, Ordering::SeqCst);
-        self.sealed.store(false, Ordering::SeqCst);
+        // The host copies go either way; a live container keeps its mounts.
+        self.remove_secrets();
+        if matches!(rm_status, Ok(true)) {
+            self.running.store(false, Ordering::SeqCst);
+            self.sealed.store(false, Ordering::SeqCst);
+        } else {
+            // Stay `running` so a later `down` retries the removal.
+            let ids: Vec<String> = self.secrets.lock().iter().map(|s| s.id.clone()).collect();
+            if !ids.is_empty() {
+                warn!(
+                    subsystem = "environment",
+                    component = "container",
+                    container = %self.name,
+                    "failed to remove container {}; secrets {} stay readable inside it until it is removed (`{} rm -f {}`)",
+                    self.name,
+                    ids.join(", "),
+                    cli.display(),
+                    self.name
+                );
+            }
+        }
         let rm_status = rm_status.context(error::RuntimeSnafu)?;
         ensure!(
             rm_status,
@@ -747,6 +911,7 @@ impl EnvironmentImpl for Container {
     }
 
     async fn clean(&self, _log: &Log) -> EnvResult<()> {
+        self.remove_secrets();
         Ok(())
     }
 
@@ -971,6 +1136,15 @@ pub mod error {
         Io { source: std::io::Error },
         #[snafu(display("container runtime failed to launch container"))]
         LaunchFailed,
+        #[snafu(display(
+            "secret {id:?} at {target:?} is not readable by container user {user:?}; {hint}"
+        ))]
+        SecretUnreadable {
+            id: String,
+            target: PathBuf,
+            user: String,
+            hint: &'static str,
+        },
         #[snafu(display("failed to load OCI image into container runtime; see {}: {source}", log.display()))]
         Load {
             source: std::io::Error,
@@ -1204,8 +1378,8 @@ mod tests {
             "removal failure must be reported"
         );
         assert!(
-            !container.running.load(Ordering::SeqCst),
-            "failed cleanup must clear running too"
+            container.running.load(Ordering::SeqCst),
+            "a container that was not removed stays tracked so down can retry"
         );
     }
 
@@ -1426,6 +1600,242 @@ mod tests {
         assert!(c.read_bytes(target).await.is_err());
         let writer = Writer::new("sink".into(), tokio::io::sink());
         assert!(c.read_stream(target, writer).await.is_err());
+    }
+
+    const SECRET: &[u8] = b"container-secret-value";
+
+    /// A container whose secret store is on tmpfs; the returned directory
+    /// holds the store.
+    fn shm_container(user: &str, workspace: &Path) -> (tempfile::TempDir, Container) {
+        let shm = tempfile::Builder::new()
+            .prefix("edo-container-test")
+            .tempdir_in("/dev/shm")
+            .unwrap();
+        let mut c = container(user, false, workspace);
+        c.secret_store = SecretStore::with_root(shm.path().join("secrets"));
+        (shm, c)
+    }
+
+    fn bytes_secret(id: &str, target: Option<&str>) -> Attachment {
+        let mut secret = edo::environment::Secret::new(
+            id,
+            SecretSource::Bytes(zeroize::Zeroizing::new(SECRET.to_vec())),
+            "fp",
+        );
+        secret.target = target.map(PathBuf::from);
+        Attachment::Secret(secret)
+    }
+
+    fn store_entries(c: &Container) -> usize {
+        std::fs::read_dir(c.secret_store.root()).map_or(0, |dir| dir.count())
+    }
+
+    #[tokio::test]
+    async fn secrets_become_readonly_bind_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let workspace = dir.path().join("ws");
+        let host = dir.path().join("key.pem");
+        std::fs::write(&host, b"file-secret").unwrap();
+        let (_shm, c) = shm_container("root", &workspace);
+        let mut file =
+            edo::environment::Secret::new("key.pem", SecretSource::File(host.clone()), "fp");
+        file.target = Some(PathBuf::from("/etc/pki/key.pem"));
+        c.attach(&log, &[bytes_secret("k", None), Attachment::Secret(file)])
+            .await
+            .unwrap();
+
+        let materialized = c.materialized.lock()[0].path().to_path_buf();
+        assert!(materialized.starts_with(c.secret_store.root()));
+        assert_eq!(std::fs::read(&materialized).unwrap(), SECRET);
+        let mut expected = argv_prefix(&workspace);
+        for (src, dst) in [
+            (materialized.as_path(), "/run/secrets/k"),
+            (host.as_path(), "/etc/pki/key.pem"),
+        ] {
+            expected.push("--mount".into());
+            expected.push(format!(
+                "type=bind,src={},dst={dst},readonly",
+                src.display()
+            ));
+        }
+        expected.extend(argv_suffix());
+        let args = c.run_args();
+        assert_eq!(args, expected);
+        assert!(!args.join(" ").contains("container-secret-value"));
+
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert!(logged.contains("attach-secret"), "{logged}");
+        assert!(
+            logged.contains(&format!("{host:?}")),
+            "file source is logged"
+        );
+        assert!(!logged.contains("container-secret-value"), "{logged}");
+
+        c.down(&log).await.unwrap();
+        assert!(
+            !materialized.exists(),
+            "down must remove materialized secrets"
+        );
+        assert_eq!(store_entries(&c), 0);
+        assert!(host.exists(), "file secrets are never removed");
+        c.clean(&log).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_removal_keeps_the_container_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let (_shm, mut c) = shm_container("root", &dir.path().join("ws"));
+        let cli = |name: &str, code: i32| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            path
+        };
+        c.config.cli = cli("failing-cli", 1);
+        c.attach(&log, &[bytes_secret("k", None)]).await.unwrap();
+        c.running.store(true, Ordering::SeqCst);
+        c.sealed.store(true, Ordering::SeqCst);
+
+        assert!(c.down(&log).await.is_err());
+        assert_eq!(store_entries(&c), 0, "host copies are removed anyway");
+        assert!(
+            c.running.load(Ordering::SeqCst),
+            "a container that may still hold secrets must not be forgotten"
+        );
+        assert!(c.down(&log).await.is_err(), "a second down retries rm");
+
+        c.config.cli = cli("working-cli", 0);
+        c.down(&log).await.unwrap();
+        assert!(!c.running.load(Ordering::SeqCst));
+        assert!(!c.sealed.load(Ordering::SeqCst));
+    }
+
+    /// `up` probes whether a non-root user can read each secret, and takes
+    /// the container down again when one can't.
+    #[tokio::test]
+    async fn up_rejects_secrets_the_container_user_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let cli = dir.path().join("unreadable-cli");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\ncase \"$*\" in *\"test -r\"*) exit 1;; esac\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        for (user, readable) in [("builder", false), ("root", true)] {
+            let (_shm, mut c) = shm_container(user, &dir.path().join("ws"));
+            c.config.cli = cli.clone();
+            c.attach(&log, &[bytes_secret("k", None)]).await.unwrap();
+            let result = c.up(&log).await;
+            if readable {
+                result.expect("root is not probed");
+                c.down(&log).await.unwrap();
+                continue;
+            }
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("not readable by container user \"builder\""),
+                "{err}"
+            );
+            assert!(err.contains("mode = 0o444"), "{err}");
+            assert!(
+                !c.running.load(Ordering::SeqCst),
+                "the container is taken down"
+            );
+            assert_eq!(store_entries(&c), 0, "host copies are removed");
+        }
+    }
+
+    #[tokio::test]
+    async fn materialized_secrets_are_removed_on_clean_and_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let (_shm, c) = shm_container("root", &dir.path().join("ws"));
+        c.attach(&log, &[bytes_secret("k", None)]).await.unwrap();
+        assert_eq!(store_entries(&c), 1);
+        c.clean(&log).await.unwrap();
+        assert_eq!(store_entries(&c), 0);
+
+        let (_shm, c) = shm_container("root", &dir.path().join("ws"));
+        c.attach(&log, &[bytes_secret("k", None)]).await.unwrap();
+        let root = c.secret_store.root().to_path_buf();
+        drop(c);
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn secret_targets_are_validated_with_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let host = dir.path();
+        for user in ["root", "builder"] {
+            let home = if user == "root" {
+                "/root/k".to_string()
+            } else {
+                format!("/home/{user}/k")
+            };
+            let cases = [
+                (
+                    vec![mount(host, "/opt"), bytes_secret("k", Some("/opt/k"))],
+                    "MountTargetConflict",
+                ),
+                (
+                    vec![mount(host, "/run/secrets/k"), bytes_secret("k", None)],
+                    "MountTargetConflict",
+                ),
+                (
+                    vec![bytes_secret("k", None), bytes_secret("k", None)],
+                    "MountTargetConflict",
+                ),
+                (vec![bytes_secret("k", Some(&home))], "MountTargetReserved"),
+                (
+                    vec![bytes_secret("k", Some("/tmp/k"))],
+                    "MountTargetReserved",
+                ),
+                (vec![bytes_secret("k", Some("run/k"))], "MountNotAbsolute"),
+                (vec![bytes_secret("../k", None)], "SecretInvalidId"),
+            ];
+            for (attachments, variant) in cases {
+                let (_shm, c) = shm_container(user, dir.path());
+                let err = c.attach(&log, &attachments).await.unwrap_err();
+                assert!(
+                    format!("{err:?}").starts_with(&format!("{variant} ")),
+                    "{user}: {attachments:?} gave {err:?}, expected {variant}"
+                );
+                assert!(c.mounts.lock().is_empty(), "failed attach must not store");
+                assert!(c.materialized.lock().is_empty());
+                assert_eq!(store_entries(&c), 0, "failed attach must not leave files");
+            }
+        }
+        // A mount attached earlier also constrains later secrets.
+        let (_shm, c) = shm_container("root", dir.path());
+        c.attach(&log, &[mount(host, "/run/secrets")])
+            .await
+            .unwrap();
+        assert!(matches!(
+            c.attach(&log, &[bytes_secret("k", None)]).await,
+            Err(edo::environment::EnvironmentError::MountTargetConflict { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn privileged_chown_only_covers_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_log(dir.path()).await;
+        let (_shm, c) = shm_container("builder", dir.path());
+        c.attach(&log, &[bytes_secret("k", None)]).await.unwrap();
+        let owner = c.workspace_owner(true).unwrap().unwrap();
+        let wrapped = privileged_wrapper("true", &owner, &c.home());
+        assert!(wrapped.contains(&format!("chown -hR {owner} /home/builder ")));
+        for mount in c.mounts.lock().iter() {
+            assert!(!mount.target.starts_with(c.home()));
+            assert!(!wrapped.contains(&mount.target.display().to_string()));
+        }
     }
 
     #[test]
@@ -1669,6 +2079,10 @@ mod tests {
             env: DashMap::new(),
             mounts: Mutex::new(Vec::new()),
             sealed: AtomicBool::new(false),
+            secret_policy: SecretPolicy::default(),
+            secret_store: SecretStore::with_root("/nonexistent/edo-test/secrets"),
+            materialized: Mutex::new(Vec::new()),
+            secrets: Mutex::new(Vec::new()),
         }
     }
 

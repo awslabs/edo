@@ -1,0 +1,28 @@
+schema-version = "1"
+
+# Secrets need an environment that accepts them; `//default` does not.
+[environment.trusted]
+kind          = "local"
+allow-secrets = true
+
+[transform.default]
+kind     = "script"
+secrets  = [{ id = "k", fingerprint = "fp-1", env = "EDO_TEST_SECRET" }]
+commands = ["echo built > {{install-root}}/out"]
+
+[transform.allowed]
+kind        = "script"
+environment = "//local_secret/trusted"
+secrets     = [{ id = "k", fingerprint = "fp-1", env = "EDO_TEST_SECRET" }]
+commands    = [
+  "set -e",
+  "sha256sum < {{secrets.k}} | cut -d' ' -f1 > {{install-root}}/k.sha256",
+]
+
+# Declares no secret, so it must not see the variable that holds one.
+[transform.unrelated]
+kind     = "script"
+commands = [
+  "if printenv EDO_TEST_SECRET; then echo 'secret variable leaked' >&2; exit 1; fi",
+  "echo clean > {{install-root}}/out",
+]

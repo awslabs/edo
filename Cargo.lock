@@ -1556,6 +1556,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 name = "edo"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "arc-handle",
  "async-compression",
  "async-recursion",
@@ -1601,6 +1602,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1657,6 +1659,7 @@ dependencies = [
  "url",
  "uuid",
  "which",
+ "zeroize",
 ]
 
 [[package]]

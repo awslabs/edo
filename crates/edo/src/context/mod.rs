@@ -147,6 +147,8 @@ impl Context {
             op = "init",
             "determined project edo target path to be: {path:?}",
         );
+        // Remove secrets left behind by edo processes that died.
+        crate::environment::SecretStore::new().sweep();
         // Load the configuration
         let config = Config::load(config).await?;
         debug!(
@@ -193,7 +195,22 @@ impl Context {
             transforms: Arc::new(DashMap::new()),
             cancellation,
         };
+        ctx.apply_storage_policy();
         Ok(ctx.clone())
+    }
+
+    /// Applies `[storage]` policy keys from the merged config to storage.
+    fn apply_storage_policy(&self) {
+        let allow = self
+            .config
+            .get("storage")
+            .and_then(|storage| {
+                storage
+                    .get(crate::storage::ALLOW_SECRET_BUILT_KEY)
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(false);
+        self.storage.set_allow_secret_built_artifacts(allow);
     }
 
     /// Return the context's project directory
@@ -204,6 +221,7 @@ impl Context {
     /// Adds any project found config nodes to the config
     pub fn add_config(&self, config: &BTreeMap<String, serde_json::Value>) {
         self.config.merge(config);
+        self.apply_storage_policy();
     }
 
     /// Loads the project from the current directory, resolving dependencies

@@ -61,6 +61,10 @@ impl Catalog {
     /// Insert an artifact into the catalog, updating prefix indexes and blob counts.
     pub fn add(&mut self, artifact: &Artifact) {
         let id = artifact.config().id();
+        // Re-saving an id replaces its manifest; drop the old blob references.
+        if self.manifests.contains_key(id) {
+            self.del(id);
+        }
         self.prefix_index
             .entry("*".into())
             .or_default()
@@ -143,6 +147,17 @@ mod tests {
             );
         }
         a
+    }
+
+    #[test]
+    fn re_adding_an_id_does_not_double_count_blobs() {
+        let mut c = Catalog::default();
+        let a = artifact("foo", "deadbeef", &[hash("aaaa")]);
+        c.add(&a);
+        c.add(&a);
+        assert_eq!(c.count(&a.layers()[0]), 1);
+        c.del(a.config().id());
+        assert!(!c.has_blob(&hash("aaaa")));
     }
 
     #[test]

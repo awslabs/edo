@@ -80,6 +80,26 @@ pub enum EnvironmentError {
     /// Attachments were requested after the environment was started.
     #[snafu(display("attachments must be added before the environment is started"))]
     AttachAfterUp,
+    /// The environment cannot isolate secrets and was not configured to accept them.
+    #[snafu(display(
+        "this environment does not support secrets (set `allow-secrets = true` on a local farm to accept them without isolation)"
+    ))]
+    SecretsUnsupported,
+    /// A secret id is not a safe file name.
+    #[snafu(display("secret id {id:?} must match [A-Za-z0-9._-]+ and not be '.' or '..'"))]
+    SecretInvalidId { id: String },
+    /// The secret store is not on tmpfs/ramfs and disk-backed storage is not allowed.
+    #[snafu(display(
+        "secret store {path:?} is not tmpfs or ramfs; set `[environment.secrets] allow-disk-backed = true` to allow it"
+    ))]
+    SecretStoreDiskBacked { path: std::path::PathBuf },
+    /// Writing a secret to the secret store failed.
+    #[snafu(display("failed to materialize secret {id:?} for {target:?}: {source}"))]
+    SecretMaterialize {
+        id: String,
+        target: std::path::PathBuf,
+        source: std::io::Error,
+    },
 }
 
 #[cfg(test)]
