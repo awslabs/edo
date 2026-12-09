@@ -23,6 +23,80 @@ fn run_script_in_container() {
     fx.edo(&["run", "//net_container_script/build"]).success();
 }
 
+/// A script transform mounts a host file read-only and executes it; the
+/// mount is neither writable nor captured, and the host file is untouched.
+#[test]
+fn run_script_with_mount_in_container() {
+    use std::os::unix::fs::MetadataExt;
+    if !container_enabled() {
+        eprintln!("skip: EDO_TEST_CONTAINER not set or no podman/docker on PATH");
+        return;
+    }
+    let fx = copy_from(&net_fixtures_root(), "net_container_mount");
+    let tool = fx.path.join("net_container_mount").join("tool.sh");
+    let before = std::fs::metadata(&tool).unwrap();
+
+    fx.edo(&["run", "//net_container_mount/build"]).success();
+    let out = fx.dir.path().join("out");
+    fx.edo(&[
+        "checkout",
+        "//net_container_mount/build",
+        out.to_str().unwrap(),
+    ])
+    .success();
+
+    let produced = find_entry(&out, "out").expect("out must exist");
+    assert_eq!(
+        std::fs::read_to_string(&produced).unwrap(),
+        "hello-from-mounted-tool\n"
+    );
+    assert!(
+        find_entry(&out, "tool").is_none(),
+        "mount captured in artifact"
+    );
+
+    let after = std::fs::metadata(&tool).unwrap();
+    assert_eq!(after.mode(), before.mode(), "host mode changed");
+    assert_eq!(after.uid(), before.uid(), "host owner changed");
+    assert_eq!(after.gid(), before.gid(), "host group changed");
+
+    // Changing the mounted content must invalidate the cached artifact.
+    std::fs::write(&tool, "#!/bin/sh\necho hello-from-updated-tool\n").unwrap();
+    fx.edo(&["run", "//net_container_mount/build"]).success();
+    let out = fx.dir.path().join("out-updated");
+    fx.edo(&[
+        "checkout",
+        "//net_container_mount/build",
+        out.to_str().unwrap(),
+    ])
+    .success();
+    let produced = find_entry(&out, "out").expect("out must exist");
+    assert_eq!(
+        std::fs::read_to_string(&produced).unwrap(),
+        "hello-from-updated-tool\n"
+    );
+}
+
+/// First file, directory, or symlink named `name` anywhere under `root`.
+fn find_entry(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if entry.file_name() == name {
+                return Some(path);
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path);
+            }
+        }
+    }
+    None
+}
+
 #[test]
 fn run_cargo_vendor_build() {
     let fx = copy_from(&net_fixtures_root(), "rust_src");

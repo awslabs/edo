@@ -30,6 +30,7 @@ mod phase {
     pub const FETCHED: &str = "fetched";
     pub const CREATE_ENV: &str = "create-env";
     pub const SETUP: &str = "setup";
+    pub const ATTACH: &str = "attach";
     pub const SPIN_UP: &str = "spin-up";
     pub const STAGE: &str = "stage";
     pub const EXECUTE: &str = "execute";
@@ -718,6 +719,12 @@ async fn drive_transform_lifecycle(
     environment.setup(&logf, ctx.storage()).await?;
     ensure_not_cancelled(token)?;
 
+    logf.set_subject("attach");
+    enter_phase(task_id, reached, phase::ATTACH);
+    let attachments = transform.attachments(ctx).await?;
+    environment.attach(&logf, &attachments).await?;
+    ensure_not_cancelled(token)?;
+
     logf.set_subject("spinup environment");
     enter_phase(task_id, reached, phase::SPIN_UP);
     environment.up(&logf).await?;
@@ -893,6 +900,7 @@ pub(crate) mod tests {
         m.expect_set_env().returning(|_, _| Ok(()));
         m.expect_get_env().returning(|_| None);
         m.expect_setup().returning(|_, _| Ok(()));
+        m.expect_attach().returning(|_, _| Ok(()));
         m.expect_up().returning(|_| Ok(()));
         m.expect_down().returning(|_| Ok(()));
         m.expect_clean().returning(|_| Ok(()));
@@ -954,6 +962,7 @@ pub(crate) mod tests {
             let env_addr = env_addr.clone();
             m.expect_environment()
                 .returning(move || Ok(env_addr.clone()));
+            m.expect_attachments().returning(|_| Ok(Vec::new()));
         }
         {
             let addr = addr.clone();
@@ -1119,6 +1128,7 @@ pub(crate) mod tests {
             let env_addr = env_addr.clone();
             m.expect_environment()
                 .returning(move || Ok(env_addr.clone()));
+            m.expect_attachments().returning(|_| Ok(Vec::new()));
         }
         {
             let addr = addr.clone();
@@ -1194,6 +1204,7 @@ pub(crate) mod tests {
             let env_addr = env_addr.clone();
             m.expect_environment()
                 .returning(move || Ok(env_addr.clone()));
+            m.expect_attachments().returning(|_| Ok(Vec::new()));
         }
         {
             let addr = addr.clone();
@@ -1271,6 +1282,7 @@ pub(crate) mod tests {
             let env_addr = env_addr.clone();
             m.expect_environment()
                 .returning(move || Ok(env_addr.clone()));
+            m.expect_attachments().returning(|_| Ok(Vec::new()));
         }
         {
             let addr = addr.clone();
@@ -1606,6 +1618,7 @@ pub(crate) mod tests {
         mock.expect_prepare().never();
         mock.expect_environment()
             .returning(|| Ok(Addr::parse("//default").unwrap()));
+        mock.expect_attachments().returning(|_| Ok(Vec::new()));
         mock.expect_stage().times(1).returning(|_, _, _| Ok(()));
         mock.expect_transform().times(1).returning({
             let addr = addr.clone();

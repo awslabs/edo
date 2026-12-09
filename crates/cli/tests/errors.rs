@@ -35,3 +35,13 @@ fn invalid_schema_is_rejected_during_loading() {
             .stderr(predicates::str::contains("failed to deserialize toml"));
     }
 }
+
+#[test]
+fn mounts_fail_closed_on_local_environment() {
+    let fx = copy_from(&error_fixtures_root(), "local_mount");
+    fx.edo(&["run", "//local_mount/build"])
+        .failure()
+        .stderr(predicates::str::contains(
+            "this environment does not support attachments",
+        ));
+}

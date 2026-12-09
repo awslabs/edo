@@ -50,6 +50,36 @@ pub enum EnvironmentError {
         "artifact staging path hint {hint:?} is unsafe: it would escape the destination root"
     ))]
     UnsafePathHint { hint: std::path::PathBuf },
+    /// The environment does not implement attachments but some were requested.
+    #[snafu(display("this environment does not support attachments"))]
+    AttachmentsUnsupported,
+    /// A mount source or target is not an absolute path.
+    #[snafu(display("mount path {path:?} must be absolute"))]
+    MountNotAbsolute { path: std::path::PathBuf },
+    /// A mount source or target contains a `..` component.
+    #[snafu(display("mount path {path:?} must not contain '..'"))]
+    MountTraversal { path: std::path::PathBuf },
+    /// A mount source or target contains `,`, `"` or a control character.
+    #[snafu(display("mount path {path:?} must not contain ',', '\"' or control characters"))]
+    MountInvalidCharacter { path: std::path::PathBuf },
+    /// A mount source does not exist on the host.
+    #[snafu(display("mount source {path:?} does not exist"))]
+    MountSourceMissing { path: std::path::PathBuf },
+    /// A mount target overlaps a path the environment reserves for itself.
+    #[snafu(display("mount target {target:?} overlaps reserved path {reserved:?}"))]
+    MountTargetReserved {
+        target: std::path::PathBuf,
+        reserved: std::path::PathBuf,
+    },
+    /// A mount target equals or nests with another mount target.
+    #[snafu(display("mount target {target:?} conflicts with mount target {other:?}"))]
+    MountTargetConflict {
+        target: std::path::PathBuf,
+        other: std::path::PathBuf,
+    },
+    /// Attachments were requested after the environment was started.
+    #[snafu(display("attachments must be added before the environment is started"))]
+    AttachAfterUp,
 }
 
 #[cfg(test)]

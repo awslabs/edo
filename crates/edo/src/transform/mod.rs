@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use crate::{
     context::{Addr, Handle, Log},
-    environment::Environment,
+    environment::{Attachment, Environment},
     storage::{Artifact, Id},
 };
 
@@ -44,6 +44,11 @@ pub trait Transform {
     /// Defaults to preparing after a build-cache miss.
     async fn needs_prepare(&self, _ctx: &Handle) -> TransformResult<bool> {
         Ok(true)
+    }
+    /// Host resources to attach to the environment before it is started.
+    /// They are not hashed automatically; fold them into [`Self::get_unique_id`].
+    async fn attachments(&self, _ctx: &Handle) -> TransformResult<Vec<Attachment>> {
+        Ok(Vec::new())
     }
     /// Prepare the transform by fetching all sources and dependent artifacts into storage.
     async fn prepare(&self, log: &Log, ctx: &Handle) -> TransformResult<()>;

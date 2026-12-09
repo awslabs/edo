@@ -101,6 +101,7 @@ pub trait Environment {
 
     // Lifecycle
     async fn setup(&self, log: &Log, storage: &Storage) -> EnvResult<()>;
+    async fn attach(&self, log: &Log, attachments: &[Attachment]) -> EnvResult<()>; // defaulted, see 5.3.1
     async fn up(&self, log: &Log) -> EnvResult<()>;
     async fn down(&self, log: &Log) -> EnvResult<()>;
     async fn clean(&self, log: &Log) -> EnvResult<()>;
@@ -122,6 +123,7 @@ Typical lifecycle driven by the `Scheduler`:
 ```
 Farm::create(log, workdir)
     → Environment::setup(log, storage)
+    → Environment::attach(log, transform.attachments(ctx))
     → Environment::up(log)
     → (write / unpack / set_env / cmd / run / read)*
     → Environment::down(log)
@@ -343,10 +345,59 @@ Source: `crates/core/src/environment/container.rs`.
 
 The `network` boolean enables the runtime's default networking; when false,
 containers are started with `--network=none`. Fine-grained network policy,
-privileges, volume mounts beyond the workdir, seccomp/LSM
-profiles, and resource limits are **not** currently surfaced in the TOML
-schema. They would need to be added either to `ContainerConfig` or delegated
-to a third-party extension.
+privileges, volume mounts beyond the workdir (other than the read-only
+host mounts below), seccomp/LSM profiles, and resource limits are **not**
+currently surfaced in the TOML schema. They would need to be added either to
+`ContainerConfig` or delegated to a third-party extension.
+
+#### 5.3.1 Host mounts (attachments)
+
+A transform can mount host paths **read-only** into its environment without
+copying them into the workspace.
+
+- **API**: `Transform::attachments(ctx)` (default: none) returns
+  `Vec<Attachment>`; `Attachment::Mount(Mount { source, target })` is the only
+  variant. The scheduler always calls `Environment::attach(log, &attachments)`
+  between `setup()` and `up()` (phase `attach`). The default `attach` fails
+  with `AttachmentsUnsupported` for non-empty input so an environment without
+  support fails loudly.
+- **Validation** (`edo::environment::validate_mounts`): source and target are
+  absolute and contain no `..`, `,`, `"` or control characters; the source exists; the target does not
+  overlap the environment home/workspace or `/tmp` (equal, inside, or a
+  parent, so `/` is rejected); no target equals or nests with another.
+- **Container**: one `--mount type=bind,src=<source>,dst=<target>,readonly`
+  per mount is added to `<cli> run`. `attach` once `up()` has begun fails with
+  `AttachAfterUp`. Mounts stay in place while a failure shell is open.
+- **Local**: unsupported. The host cannot enforce read-only mounts at
+  arbitrary paths, so `attach` fails with `AttachmentsUnsupported`.
+- **Caching**: attachments do not feed the transform's unique id. A transform
+  whose output depends on mounted content must mix a fingerprint into its own
+  `get_unique_id`.
+- **Script transforms** accept a `mounts` list and therefore need a container
+  environment (the default `local` environment rejects them). Relative
+  `source` paths resolve against the project directory. Each mount's `target`
+  and a content digest of its `source` feed the script's id; host source paths
+  do not, keeping ids portable:
+
+  ```toml
+  [transform.build]
+  kind        = "script"
+  environment = "//project/container-env"
+  mounts      = [{ source = "tools/tool.sh", target = "/opt/test/bin/tool" }]
+  commands    = ["/opt/test/bin/tool > {{install-root}}/out"]
+  ```
+
+  The digest covers each entry's path, type, symlink target, file bytes and
+  executable bit; symlinks are not followed, and FIFOs, sockets and devices
+  are rejected. Sources are re-read on every run and again after the script;
+  a change in between fails the run with `MountChanged`.
+
+  For large mounts, set `fingerprint` to hash that string instead of the
+  content. You must change it whenever the content changes:
+
+  ```toml
+  mounts = [{ source = "/opt/toolchain", target = "/opt/toolchain", fingerprint = "gcc-14.3.0-r2" }]
+  ```
 
 ### 5.4 Note on sandboxing backends
 
