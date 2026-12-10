@@ -33,8 +33,11 @@ fn out_bytes(out: Option<&PathBuf>) -> Vec<u8> {
 impl FromElement for LocalSource {
     type Error = error::Error;
 
-    async fn new(element: &Element, _: &Context) -> Result<Self, error::Error> {
-        element.get().map_err(|e| e.into())
+    async fn new(element: &Element, ctx: &Context) -> Result<Self, error::Error> {
+        let mut source: Self = element.get()?;
+        // Relative paths are project-relative, not cwd-relative.
+        source.path = ctx.project_dir().join(&source.path);
+        Ok(source)
     }
 }
 

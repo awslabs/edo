@@ -9,7 +9,8 @@ pub struct List {}
 
 impl List {
     pub async fn run(&self, args: Args) -> Result<()> {
-        let ctx = super::create_context(&args, None, HashMap::default(), true).await?;
+        let ctx =
+            super::create_context(&args, None, HashMap::default(), super::lock_mode(&args)).await?;
         ctx.print_transforms();
         Ok(())
     }

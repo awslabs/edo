@@ -163,6 +163,34 @@ the DAG as a regular source.
 written to `edo.lock.json`. `edo update` refreshes the lock; subsequent
 commands run locked, skipping re-resolution when the manifest digest matches.
 
+**Locking**: a loaded lock is *fresh* when its digest matches the current
+`[requires]` digest (`Project::requirements_digest`) and it has an entry for
+every requirement; otherwise it is *stale*. The `LockMode` picks the action:
+
+| Mode | Missing | Fresh | Stale |
+|---|---|---|---|
+| `auto` | resolve + store | reuse | resolve + store |
+| `locked` | resolve + store | reuse | error |
+| `frozen` | error | reuse | error |
+| `update` | resolve + store | resolve + store | resolve + store |
+| `read-only` | resolve (no store) | reuse | resolve (no store) |
+
+`update` never loads the existing lock, so it can repair a corrupt one.
+`edo update` always uses `update`; every other subcommand defaults to
+`locked`, which the global `--lock-mode <auto|locked|frozen|read-only>` flag
+overrides (`--lock-mode` is rejected with `edo update`). `--lock-file <path>`
+moves the lock away from `<project>/edo.lock.json`. `FileLockStore` writes
+through a synced temp file renamed over the lock, so an interrupted write
+never leaves a partial lock.
+
+Lock persistence goes through the `LockStore` trait (`load`, `store`,
+`describe`). `FileLockStore` is the default and `MemoryLockStore` keeps the
+lock in memory. Embedders pass a custom store and mode through
+`ProjectOptions` to `Context::load_project_with`, and read the effective lock
+back with `Context::resolved_lock()`. `Context::init_with_options` takes an
+explicit project directory in place of the current directory; relative
+`local` source paths are resolved against it.
+
 #### 3.2.4 Environment & Farm
 
 An `Environment` is an isolated execution context with a `setup → up →

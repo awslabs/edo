@@ -33,6 +33,15 @@ pub mod error {
             "artifact staging path hint {hint:?} is unsafe: it would escape the output root"
         ))]
         UnsafePathHint { hint: std::path::PathBuf },
+        #[snafu(display(
+            "--lock-mode cannot be used with `edo update`, which always re-resolves the lock"
+        ))]
+        LockModeWithUpdate,
+        #[snafu(display("{source}; run `{remedy}` to refresh it"))]
+        Lock {
+            source: Box<edo::context::ContextError>,
+            remedy: String,
+        },
         #[snafu(transparent)]
         Context { source: edo::context::ContextError },
         #[snafu(transparent)]
@@ -68,10 +77,28 @@ pub struct Args {
     /// explicit path.
     #[arg(long, default_value = "default")]
     event_log: edo::context::EventLog,
+    /// Lock behavior for every subcommand except `update`: auto, locked,
+    /// frozen, or read-only (default: locked). `edo update` always
+    /// re-resolves and rewrites the lock.
+    #[arg(long, global = true, value_parser = parse_lock_mode)]
+    lock_mode: Option<edo::context::LockMode>,
+    /// Lock file location (default: `<project>/edo.lock.json`).
+    #[arg(long, global = true)]
+    lock_file: Option<PathBuf>,
     #[clap(subcommand)]
     command: Commands,
     #[arg(skip)]
     cancellation: CancellationToken,
+}
+
+fn parse_lock_mode(value: &str) -> std::result::Result<edo::context::LockMode, String> {
+    match value.parse::<edo::context::LockMode>() {
+        Ok(edo::context::LockMode::Update) => {
+            Err("use the `update` subcommand to re-resolve the lock".into())
+        }
+        Ok(mode) => Ok(mode),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[derive(Parser, Debug, Clone)]
