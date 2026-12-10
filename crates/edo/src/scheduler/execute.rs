@@ -83,6 +83,10 @@ pub async fn execute(
                 // starved while we wait on the user.
                 let should_quit = run_blocking(|| {
                     ctx.log().prompt(|| {
+                        // Only a user stop (quit or Ctrl-C) cancels the session token.
+                        if ctx.cancellation().is_cancelled() {
+                            return Ok(true);
+                        }
                         'prompt: loop {
                             let index = Select::new()
                                 .items(options.as_slice())
@@ -139,8 +143,7 @@ pub async fn execute(
 mod tests {
     //! Tests for `execute`.
     //!
-    //! Scope: success-path only. Failure paths drive an interactive
-    //! `dialoguer` prompt, which requires a TTY harness we do not have.
+    //! Scope: paths that never prompt; `dialoguer` needs a TTY.
 
     use super::*;
     use crate::context::{Addr, Context, LogVerbosity};
@@ -275,5 +278,44 @@ mod tests {
         .expect("execute success");
         assert_eq!(artifact.config().id().digest(), &digest);
         assert_eq!(artifact.config().id().name(), "exec_mock");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn execute_failure_after_user_stop_skips_prompt() {
+        let Some(ctx) = try_shared_context().await else {
+            eprintln!("skip: subscriber already initialized");
+            return;
+        };
+        let session = tokio_util::sync::CancellationToken::new();
+        session.cancel();
+        let handle = ctx.get_handle().with_cancellation(session);
+        let log = handle.log().create("execute-stop-test").await.expect("log");
+        let env = mini_farm().create(&log, Path::new("/")).await.expect("env");
+        let mut t = MockTransformImpl::new();
+        t.expect_transform().times(1).returning(|_, _, _| {
+            TransformStatus::Retryable(
+                None,
+                crate::transform::TransformError::Implementation {
+                    source: Box::new(std::io::Error::other("mock failure")),
+                },
+            )
+        });
+        t.expect_can_shell().return_const(true);
+        let transform = Transform::new(t);
+
+        let err = execute(
+            &log,
+            &handle,
+            &Addr::parse("//exec/stopped").unwrap(),
+            &transform,
+            &env,
+        )
+        .await
+        .expect_err("failure must surface without a prompt");
+        assert!(
+            matches!(err, error::SchedulerError::Passthrough { .. }),
+            "expected the transform failure, got {err:?}"
+        );
     }
 }
