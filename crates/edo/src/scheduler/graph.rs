@@ -174,7 +174,10 @@ impl Graph {
             let id = match ctx.unique_id_of(&node.addr).await {
                 Ok(id) => id,
                 Err(e) => {
-                    sync_error = Some(e.into());
+                    // Report the failure that caused the cancel instead.
+                    if !token.is_cancelled() {
+                        sync_error = Some(e.into());
+                    }
                     break 'outer;
                 }
             };

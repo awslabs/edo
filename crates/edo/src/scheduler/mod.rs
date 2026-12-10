@@ -42,9 +42,9 @@
 //! The scheduler cooperates with the [`Context`]'s
 //! [`CancellationToken`](tokio_util::sync::CancellationToken). Workers
 //! check the token between lifecycle stages, and the dispatcher refuses
-//! to enqueue new work once cancellation is observed. A first failure or
-//! a user-driven `quit` from [`execute::execute`] both flip the same
-//! switch.
+//! to enqueue new work once cancellation is observed. A first failure
+//! cancels the phase token; a user `quit` or Ctrl-C cancels the session
+//! token, which also suppresses later failure prompts.
 
 use graph::Graph;
 use snafu::ResultExt;
