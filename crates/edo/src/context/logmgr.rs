@@ -111,13 +111,14 @@ const TRACE_ONLY: &[&str] = &[
 ];
 
 /// Controls the tracing verbosity level for the log manager.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LogVerbosity {
     /// Emit trace-level and above.
     Trace,
     /// Emit debug-level and above.
     Debug,
     /// Emit info-level and above (default).
+    #[default]
     Info,
 }
 

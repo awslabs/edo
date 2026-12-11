@@ -9,10 +9,17 @@
 use sha2::{Digest, Sha256};
 use snafu::{OptionExt, ResultExt};
 use std::collections::HashMap;
-use std::fs::{File, read_dir};
+use std::fs::read_dir;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::{Context, ContextResult as Result, address::Addr, error, lock::Lock, schema::Schema};
+use super::{
+    Context, ContextResult as Result,
+    address::Addr,
+    error,
+    lock::{Action, FileLockStore, Lock, LockMode, LockState, LockStore, ProjectOptions},
+    schema::Schema,
+};
 use crate::source::{Dependency, Resolver};
 
 /// Intermediate representation of a loaded edo project.
@@ -50,7 +57,7 @@ impl Project {
     /// change. Only the requires table participates: changes to plugin
     /// configuration that don't affect resolution shouldn't invalidate
     /// resolved versions.
-    fn calculate_digest(&self) -> Result<String> {
+    pub fn requirements_digest(&self) -> Result<String> {
         let mut hasher = Sha256::new();
         let bytes = serde_json::to_vec(self.schema.requires()).context(error::SerializeSnafu)?;
         hasher.update(&bytes);
@@ -58,18 +65,42 @@ impl Project {
         Ok(base16::encode_lower(digest.as_slice()))
     }
 
+    #[cfg(test)]
+    fn calculate_digest(&self) -> Result<String> {
+        self.requirements_digest()
+    }
+
     /// Loads all `edo.toml` files under `path`, resolves dependencies, and
     /// registers plugins, environments, and transforms with the given
     /// [`Context`].
+    ///
+    /// `error_on_lock` maps to [`LockMode::Locked`] when set, otherwise
+    /// [`LockMode::Auto`].
     pub async fn load<P: AsRef<Path>>(path: P, ctx: &Context, error_on_lock: bool) -> Result<()> {
+        Self::load_with(path, ctx, Self::legacy_options(error_on_lock)).await
+    }
+
+    /// Like [`Project::load`], with explicit lock options.
+    pub async fn load_with<P: AsRef<Path>>(
+        path: P,
+        ctx: &Context,
+        opts: ProjectOptions,
+    ) -> Result<()> {
         let mut schema = Schema::default();
         Self::walk(&Addr::default(), path.as_ref(), &mut schema)?;
         let mut project = Self {
             project_path: path.as_ref().to_path_buf(),
             schema,
         };
-        project.build(ctx, error_on_lock).await?;
+        project.build_with(ctx, opts).await?;
         Ok(())
+    }
+
+    fn legacy_options(error_on_lock: bool) -> ProjectOptions {
+        ProjectOptions {
+            mode: error_on_lock.into(),
+            store: None,
+        }
     }
 
     /// Recursively walks `directory`, parsing every `edo.toml` it finds and
@@ -100,8 +131,14 @@ impl Project {
     /// Resolves dependencies, registers plugins/environments/transforms, and
     /// writes the lock file when needed.
     pub async fn build(&mut self, ctx: &Context, error_on_lock: bool) -> Result<()> {
+        self.build_with(ctx, Self::legacy_options(error_on_lock))
+            .await
+    }
+
+    /// Like [`Project::build`], with explicit lock mode and store.
+    pub async fn build_with(&mut self, ctx: &Context, opts: ProjectOptions) -> Result<()> {
         // Calculate the digest of the project configuration.
-        let digest = self.calculate_digest()?;
+        let digest = self.requirements_digest()?;
         info!(
             subsystem = "context",
             component = "project",
@@ -109,8 +146,6 @@ impl Project {
             "calculated digest to be {digest}"
         );
         ctx.add_config(self.schema.get_config());
-
-        let mut locked_reused = false;
 
         // Resolve all storage backends.
         for (name, element) in self.schema.get_source_caches() {
@@ -144,119 +179,86 @@ impl Project {
                 .await?;
         }
 
-        // Reuse matching locks; reject stale locks in locked mode.
-        let lock_file = self.project_path.join("edo.lock.json");
-        let lock = if lock_file.exists() {
-            trace!(
-                subsystem = "context",
-                component = "project",
-                op = "resolution",
-                "existing lock file discovered"
-            );
-            let mut file = File::open(&lock_file).context(error::IoSnafu)?;
-            let lock: Lock = serde_json::from_reader(&mut file).context(error::SerializeSnafu)?;
-            if lock.digest() == digest {
-                locked_reused = true;
+        let store: Arc<dyn LockStore> = opts.store.unwrap_or_else(|| {
+            Arc::new(FileLockStore::new(self.project_path.join("edo.lock.json")))
+        });
+        let mode = opts.mode;
+        // Update ignores any existing lock so a corrupt one can be repaired.
+        let loaded = if mode == LockMode::Update {
+            None
+        } else {
+            store.load().await?
+        };
+        let state = super::lock::classify(loaded.as_ref(), &digest, self.schema.requires());
+        trace!(
+            subsystem = "context",
+            component = "project",
+            op = "resolution",
+            "lock state {state:?} in mode {mode}"
+        );
+        let action = super::lock::decide(mode, &state);
+        let locked_reused = action == Action::Reuse;
+        let lock = match (action, loaded) {
+            (Action::Reuse, Some(lock)) => {
                 crate::ui_info!(
                     subsystem = "context",
                     component = "project",
                     op = "resolution";
                     "no changes detected in project (digest {digest}), reusing lock resolution file"
                 );
-                Some(lock)
-            } else if error_on_lock {
-                return error::DependencyChangeSnafu {}.fail();
-            } else {
-                crate::ui_info!(
-                    subsystem = "context",
-                    component = "project",
-                    op = "resolution";
-                    "project changed since lockfile was written ({} -> {}); re-resolving",
-                    lock.digest(),
-                    digest
-                );
-                None
+                let pending: Vec<_> = self.schema.requires().keys().cloned().collect();
+                for addr in pending {
+                    // classify guarantees every requirement is present.
+                    let resolved = lock
+                        .content()
+                        .get(&addr)
+                        .context(error::MalformedLockSnafu { addr: addr.clone() })?;
+                    self.schema.add_source(&addr, resolved);
+                }
+                lock
             }
-        } else {
-            None
+            (Action::Error, _) => {
+                let location = store.describe();
+                return match state {
+                    LockState::Stale(missing) => error::DependencyChangeSnafu {
+                        location,
+                        mode,
+                        missing,
+                    }
+                    .fail(),
+                    _ => error::LockMissingSnafu { location, mode }.fail(),
+                };
+            }
+            (Action::Resolve { store: persist }, loaded) => {
+                if let (Some(old), LockState::Stale(missing)) = (loaded, &state) {
+                    if old.digest() != digest {
+                        crate::ui_info!(
+                            subsystem = "context",
+                            component = "project",
+                            op = "resolution";
+                            "project changed since lockfile was written ({} -> {}); re-resolving",
+                            old.digest(),
+                            digest
+                        );
+                    } else {
+                        let addrs: Vec<String> = missing.iter().map(ToString::to_string).collect();
+                        crate::ui_info!(
+                            subsystem = "context",
+                            component = "project",
+                            op = "resolution";
+                            "lockfile is missing entries for {}; re-resolving",
+                            addrs.join(", ")
+                        );
+                    }
+                }
+                let lock = self.resolve(ctx, digest).await?;
+                if persist {
+                    store.store(&lock).await?;
+                }
+                lock
+            }
+            (Action::Reuse, None) => unreachable!("a fresh lock was loaded"),
         };
-        if let Some(lock) = lock {
-            let pending: Vec<_> = self.schema.requires().keys().cloned().collect();
-            for addr in pending {
-                let resolved = lock
-                    .content()
-                    .get(&addr)
-                    .context(error::MalformedLockSnafu { addr: addr.clone() })?;
-                self.schema.add_source(&addr, resolved);
-            }
-        } else {
-            // Resolve requirements and write the lockfile.
-            let mut resolver = Resolver::default();
-            let mut vendors = HashMap::new();
-            for (addr, element) in self.schema.vendors() {
-                let vendor = ctx.add_vendor(element).await?;
-                vendors.insert(addr.to_string(), vendor.clone());
-                info!(
-                    subsystem = "context",
-                    component = "project",
-                    op = "resolution",
-                    addr = %addr,
-                    "register vendor"
-                );
-                resolver.add_vendor(&addr.to_string(), vendor.clone());
-            }
-            // For every requires entry, build the resolver database and
-            // register the dependency.
-            let mut need_resolution = Vec::new();
-            for (addr, requirement) in self.schema.requires() {
-                debug!(
-                    subsystem = "context",
-                    component = "project",
-                    op = "resolution",
-                    addr = %addr,
-                    "needs resolution"
-                );
-                let dep = Dependency::new(addr, requirement, ctx).await?;
-                resolver.build_db(dep.name.as_str()).await?;
-                need_resolution.push(dep);
-            }
-
-            // resolvo runs synchronously off rayon; offload via spawn_blocking.
-            trace!(
-                subsystem = "context",
-                component = "project",
-                op = "resolution",
-                "vendored dependency resolution"
-            );
-            let resolved = tokio::task::spawn_blocking(move || resolver.resolve(need_resolution))
-                .await
-                .context(error::ResolverJoinSnafu)??;
-
-            let mut lock = Lock::new(digest);
-
-            for (addr, (vendor_name, name, version)) in resolved.iter() {
-                crate::ui_info!(
-                    subsystem = "context",
-                    component = "project",
-                    op = "resolution",
-                    id = addr;
-                    "resolved {addr} to {name}@{version} from vendor {vendor_name}"
-                );
-                let vendor = vendors
-                    .get(vendor_name)
-                    .context(error::MissingVendorSnafu { name: vendor_name })?;
-                let resolved = vendor.resolve(name, version).await?;
-                lock.content_mut().insert(addr.clone(), resolved.clone());
-                self.schema.add_source(addr, &resolved);
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(self.project_path.join("edo.lock.json"))
-                .context(error::IoSnafu)?;
-            serde_json::to_writer_pretty(&mut file, &lock).context(error::SerializeSnafu)?;
-        }
 
         // Resolve every embedded source map into concrete element references.
         self.schema.resolve_sources()?;
@@ -290,8 +292,74 @@ impl Project {
             farms = self.schema.environments().len(),
             locked = locked_reused
         );
+        // Published last so a failed load never exposes a lock.
+        ctx.set_resolved_lock(lock);
 
         Ok(())
+    }
+
+    /// Runs vendor-backed resolution for every requirement, registering the
+    /// resolved sources and returning the resulting lock.
+    async fn resolve(&mut self, ctx: &Context, digest: String) -> Result<Lock> {
+        let mut resolver = Resolver::default();
+        let mut vendors = HashMap::new();
+        for (addr, element) in self.schema.vendors() {
+            let vendor = ctx.add_vendor(element).await?;
+            vendors.insert(addr.to_string(), vendor.clone());
+            info!(
+                subsystem = "context",
+                component = "project",
+                op = "resolution",
+                addr = %addr,
+                "register vendor"
+            );
+            resolver.add_vendor(&addr.to_string(), vendor.clone());
+        }
+        // For every requires entry, build the resolver database and
+        // register the dependency.
+        let mut need_resolution = Vec::new();
+        for (addr, requirement) in self.schema.requires() {
+            debug!(
+                subsystem = "context",
+                component = "project",
+                op = "resolution",
+                addr = %addr,
+                "needs resolution"
+            );
+            let dep = Dependency::new(addr, requirement, ctx).await?;
+            resolver.build_db(dep.name.as_str()).await?;
+            need_resolution.push(dep);
+        }
+
+        // resolvo runs synchronously off rayon; offload via spawn_blocking.
+        trace!(
+            subsystem = "context",
+            component = "project",
+            op = "resolution",
+            "vendored dependency resolution"
+        );
+        let resolved = tokio::task::spawn_blocking(move || resolver.resolve(need_resolution))
+            .await
+            .context(error::ResolverJoinSnafu)??;
+
+        let mut lock = Lock::new(digest);
+
+        for (addr, (vendor_name, name, version)) in resolved.iter() {
+            crate::ui_info!(
+                subsystem = "context",
+                component = "project",
+                op = "resolution",
+                id = addr;
+                "resolved {addr} to {name}@{version} from vendor {vendor_name}"
+            );
+            let vendor = vendors
+                .get(vendor_name)
+                .context(error::MissingVendorSnafu { name: vendor_name })?;
+            let resolved = vendor.resolve(name, version).await?;
+            lock.content_mut().insert(addr.clone(), resolved.clone());
+            self.schema.add_source(addr, &resolved);
+        }
+        Ok(lock)
     }
 }
 
@@ -498,19 +566,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial_test::serial(log_manager)]
-    async fn changed_requirement_refreshes_sources_and_lock() {
-        use crate::context::{Config, Element, FromElementNoContext, Registry};
-        use crate::scheduler::Scheduler;
-        use crate::source::{MockVendorImpl, Vendor};
-        use crate::storage::{Backend, LocalBackend, Storage};
-        use std::collections::{BTreeMap, HashSet};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+    use crate::context::lock::MemoryLockStore;
+    use crate::context::{Config, Element, FromElementNoContext, Registry};
+    use crate::scheduler::Scheduler;
+    use crate::source::{MockVendorImpl, Vendor};
+    use crate::storage::{Backend, LocalBackend, Storage};
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Builds a `Context` rooted at a fresh temp dir with a `test` vendor
+    /// kind registered. The returned counter tracks vendor factory calls;
+    /// each factory call expects exactly one `resolve`.
+    async fn test_context() -> (Context, TempDir, Arc<AtomicUsize>) {
         let dir = TempDir::new().unwrap();
         let config = Config::default();
         let local = LocalBackend::new(
@@ -539,6 +606,7 @@ mod tests {
             transforms: Arc::default(),
             args: HashMap::default(),
             cancellation: tokio_util::sync::CancellationToken::new(),
+            resolved_lock: Arc::default(),
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
@@ -573,9 +641,12 @@ mod tests {
                 }
             }),
         );
-        let project = |version: &str| {
-            let schema = format!(
-                r#"schema-version = "1"
+        (ctx, dir, calls)
+    }
+
+    fn vendored_project(path: &Path, version: &str) -> Project {
+        let schema = format!(
+            r#"schema-version = "1"
 [vendor.private]
 kind = "test"
 [requires.pkg]
@@ -583,14 +654,48 @@ kind = "local"
 at = "={version}"
 vendor = "//private"
 "#
-            );
-            Project {
-                project_path: dir.path().to_path_buf(),
-                schema: toml::from_str(&schema).unwrap(),
-            }
+        );
+        let mut project = Project {
+            project_path: path.to_path_buf(),
+            schema: toml::from_str(&schema).unwrap(),
         };
+        project.schema.propagate();
+        project
+    }
+
+    fn opts(mode: LockMode, store: &MemoryLockStore) -> ProjectOptions {
+        ProjectOptions {
+            mode,
+            store: Some(Arc::new(store.clone())),
+        }
+    }
+
+    /// A lock that is fresh for `vendored_project(_, version)`.
+    fn fresh_lock(dir: &Path, version: &str) -> Lock {
+        let digest = vendored_project(dir, version)
+            .requirements_digest()
+            .unwrap();
+        let mut lock = Lock::new(digest);
+        lock.content_mut().insert(
+            addr("pkg"),
+            Element::builder()
+                .addr(addr("pkg"))
+                .kind("local")
+                .config(BTreeMap::from([(
+                    "version".into(),
+                    serde_json::json!(version),
+                )]))
+                .build(),
+        );
+        lock
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn changed_requirement_refreshes_sources_and_lock() {
+        let (ctx, dir, calls) = test_context().await;
+        let project = |version: &str| vendored_project(dir.path(), version);
         let mut first = project("1.0.0");
-        first.schema.propagate();
         let dependency =
             Dependency::new(&addr("pkg"), &first.schema.requires()[&addr("pkg")], &ctx)
                 .await
@@ -602,10 +707,9 @@ vendor = "//private"
             "1.0.0"
         );
         let mut changed = project("2.0.0");
-        changed.schema.propagate();
         assert!(matches!(
             changed.build(&ctx, true).await,
-            Err(error::ContextError::DependencyChange)
+            Err(error::ContextError::DependencyChange { .. })
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         changed.build(&ctx, false).await.unwrap();
@@ -626,5 +730,152 @@ vendor = "//private"
         );
         assert_eq!(reused.schema.sources()[&addr("pkg")].addr, addr("pkg"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn read_only_without_lock_resolves_without_storing() {
+        let (ctx, dir, calls) = test_context().await;
+        let store = MemoryLockStore::new();
+        let mut project = vendored_project(dir.path(), "1.0.0");
+        project
+            .build_with(&ctx, opts(LockMode::ReadOnly, &store))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            project.schema.sources()[&addr("pkg")].config["version"],
+            "1.0.0"
+        );
+        assert!(store.get().is_none());
+        assert_eq!(store.stores(), 0);
+        assert!(!dir.path().join("edo.lock.json").exists());
+        assert!(ctx.resolved_lock().is_some());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn frozen_without_lock_fails_without_vendor() {
+        let (ctx, dir, calls) = test_context().await;
+        let store = MemoryLockStore::new();
+        let result = vendored_project(dir.path(), "1.0.0")
+            .build_with(&ctx, opts(LockMode::Frozen, &store))
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(error::ContextError::LockMissing { location, mode: LockMode::Frozen })
+                    if location == "memory"
+            ),
+            "{result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.stores(), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn fresh_seeded_lock_is_reused_without_vendor() {
+        let (ctx, dir, calls) = test_context().await;
+        for mode in [
+            LockMode::Locked,
+            LockMode::Frozen,
+            LockMode::Auto,
+            LockMode::ReadOnly,
+        ] {
+            let store = MemoryLockStore::with_lock(fresh_lock(dir.path(), "1.0.0"));
+            let mut project = vendored_project(dir.path(), "1.0.0");
+            project.build_with(&ctx, opts(mode, &store)).await.unwrap();
+            assert_eq!(
+                project.schema.sources()[&addr("pkg")].config["version"],
+                "1.0.0",
+                "{mode}"
+            );
+            assert_eq!(store.stores(), 0, "{mode}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn update_resolves_and_stores_once() {
+        let (ctx, dir, calls) = test_context().await;
+        let store = MemoryLockStore::with_lock(fresh_lock(dir.path(), "1.0.0"));
+        let mut project = vendored_project(dir.path(), "1.0.0");
+        project
+            .build_with(&ctx, opts(LockMode::Update, &store))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.stores(), 1);
+        assert!(!dir.path().join("edo.lock.json").exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn failed_load_does_not_publish_resolved_lock() {
+        let (ctx, dir, _) = test_context().await;
+        let store = MemoryLockStore::new();
+        let mut project = vendored_project(dir.path(), "1.0.0");
+        let broken: Schema =
+            toml::from_str("schema-version = \"1\"\n[transform.broken]\nkind = \"nonexistent\"")
+                .unwrap();
+        project.schema.merge(&broken);
+        let result = project.build_with(&ctx, opts(LockMode::Auto, &store)).await;
+        assert!(result.is_err());
+        assert!(ctx.resolved_lock().is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn resolved_lock_matches_between_resolve_and_reuse() {
+        let (ctx, dir, calls) = test_context().await;
+        let store = MemoryLockStore::new();
+        vendored_project(dir.path(), "1.0.0")
+            .build_with(&ctx, opts(LockMode::Auto, &store))
+            .await
+            .unwrap();
+        let resolved = serde_json::to_value(ctx.resolved_lock().unwrap()).unwrap();
+        vendored_project(dir.path(), "1.0.0")
+            .build_with(&ctx, opts(LockMode::Locked, &store))
+            .await
+            .unwrap();
+        let reused = serde_json::to_value(ctx.resolved_lock().unwrap()).unwrap();
+        assert_eq!(resolved, reused);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.stores(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn locked_stale_error_names_store_and_mode() {
+        let (ctx, dir, calls) = test_context().await;
+        let store = MemoryLockStore::with_lock(fresh_lock(dir.path(), "1.0.0"));
+        let err = vendored_project(dir.path(), "2.0.0")
+            .build_with(&ctx, opts(LockMode::Locked, &store))
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(&store.describe()), "{message}");
+        assert!(message.contains("mode=locked"), "{message}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_manager)]
+    async fn lock_missing_entry_is_stale() {
+        let (ctx, dir, calls) = test_context().await;
+        let mut lock = fresh_lock(dir.path(), "1.0.0");
+        lock.content_mut().clear();
+        let store = MemoryLockStore::with_lock(lock);
+        let err = vendored_project(dir.path(), "1.0.0")
+            .build_with(&ctx, opts(LockMode::Frozen, &store))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, error::ContextError::DependencyChange { missing, .. } if missing == &[addr("pkg")]),
+            "{err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

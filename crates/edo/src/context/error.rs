@@ -7,7 +7,16 @@
 use snafu::Snafu;
 use tracing_subscriber::util::TryInitError;
 
-use super::Addr;
+use super::{Addr, LockMode};
+
+fn missing_suffix(missing: &[Addr]) -> String {
+    if missing.is_empty() {
+        String::new()
+    } else {
+        let addrs: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        format!(" (missing: {})", addrs.join(", "))
+    }
+}
 
 /// Enumerates all errors that can occur within the context module.
 #[derive(Snafu, Debug)]
@@ -37,8 +46,31 @@ pub enum ContextError {
         source: std::io::Error,
     },
     /// Dependencies changed since the lockfile was generated.
-    #[snafu(display("dependencies have changed, run edo update to update the lockfile"))]
-    DependencyChange,
+    #[snafu(display("lock at {location} is stale (mode={mode}){}", missing_suffix(missing)))]
+    DependencyChange {
+        /// Where the lock lives, from [`LockStore::describe`](super::LockStore::describe).
+        location: String,
+        /// The lock mode that rejected the lock.
+        mode: LockMode,
+        /// Required addresses absent from the lock.
+        missing: Vec<Addr>,
+    },
+    /// No lock exists and the mode forbids resolving one.
+    #[snafu(display("no lock at {location} (mode={mode})"))]
+    LockMissing {
+        /// Where the lock was expected.
+        location: String,
+        /// The lock mode that required a lock.
+        mode: LockMode,
+    },
+    /// A lock store failed to load or persist a lock.
+    #[snafu(display("lock store at {location} failed: {source}"))]
+    LockStore {
+        /// Where the lock lives.
+        location: String,
+        /// The underlying store error.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// TOML deserialization failed.
     #[snafu(display("failed to deserialize toml: {source}"))]
     Deserialize {
@@ -212,11 +244,33 @@ mod tests {
 
     #[test]
     fn display_dependency_change() {
-        let e = ContextError::DependencyChange;
+        let e = ContextError::DependencyChange {
+            location: "edo.lock.json".into(),
+            mode: LockMode::Locked,
+            missing: vec![],
+        };
         assert_eq!(
             e.to_string(),
-            "dependencies have changed, run edo update to update the lockfile"
+            "lock at edo.lock.json is stale (mode=locked)"
         );
+        let e = ContextError::DependencyChange {
+            location: "memory".into(),
+            mode: LockMode::Frozen,
+            missing: vec![Addr::parse("//a").unwrap(), Addr::parse("//b").unwrap()],
+        };
+        assert_eq!(
+            e.to_string(),
+            "lock at memory is stale (mode=frozen) (missing: //a, //b)"
+        );
+    }
+
+    #[test]
+    fn display_lock_missing() {
+        let e = ContextError::LockMissing {
+            location: "x.json".into(),
+            mode: LockMode::Frozen,
+        };
+        assert_eq!(e.to_string(), "no lock at x.json (mode=frozen)");
     }
 
     #[test]

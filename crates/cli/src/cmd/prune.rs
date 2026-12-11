@@ -17,7 +17,8 @@ pub struct Prune {
 
 impl Prune {
     pub async fn run(&self, args: Args) -> Result<()> {
-        let ctx = super::create_context(&args, None, HashMap::default(), true).await?;
+        let ctx =
+            super::create_context(&args, None, HashMap::default(), super::lock_mode(&args)).await?;
         // Prune the local cache
         if self.all {
             ctx.storage().prune_local_all().await?;

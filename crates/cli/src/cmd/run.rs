@@ -23,7 +23,7 @@ impl Run {
                 .clone()
                 .map(HashMap::from_iter)
                 .unwrap_or_default(),
-            true,
+            super::lock_mode(&args),
         )
         .await?;
         let addr = Addr::parse(self.addr.as_str())?;

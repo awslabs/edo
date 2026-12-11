@@ -86,6 +86,27 @@ pub struct Context {
     args: HashMap<String, String>,
     /// User cancellation shared across handles.
     cancellation: CancellationToken,
+    /// The lock produced by the most recent project build.
+    resolved_lock: Arc<parking_lot::Mutex<Option<Lock>>>,
+}
+
+/// Options for [`Context::init_with_options`].
+#[derive(Default)]
+pub struct ContextOptions {
+    /// Project root; defaults to the current directory.
+    pub project_dir: Option<PathBuf>,
+    /// Edo state directory; defaults to `<project_dir>/.edo`.
+    pub state_dir: Option<PathBuf>,
+    /// Explicit configuration file.
+    pub config: Option<PathBuf>,
+    /// Command line template arguments.
+    pub args: HashMap<String, String>,
+    /// Console log verbosity.
+    pub verbosity: LogVerbosity,
+    /// JSONL event log destination.
+    pub event_log: EventLog,
+    /// Session cancellation token.
+    pub cancellation: CancellationToken,
 }
 
 unsafe impl Send for Context {}
@@ -129,9 +150,35 @@ impl Context {
         ProjectPath: AsRef<Path>,
         ConfigPath: AsRef<Path>,
     {
-        let project_dir = current_dir().context(error::IoSnafu)?;
-        let path = if let Some(path) = path.as_ref() {
-            path.as_ref().to_path_buf()
+        Self::init_with_options(ContextOptions {
+            project_dir: None,
+            state_dir: path.map(|p| p.as_ref().to_path_buf()),
+            config: config.map(|p| p.as_ref().to_path_buf()),
+            args,
+            verbosity,
+            event_log,
+            cancellation,
+        })
+        .await
+    }
+
+    /// Initializes a context from explicit [`ContextOptions`].
+    pub async fn init_with_options(opts: ContextOptions) -> ContextResult<Self> {
+        let ContextOptions {
+            project_dir,
+            state_dir,
+            config,
+            args,
+            verbosity,
+            event_log,
+            cancellation,
+        } = opts;
+        let project_dir = match project_dir {
+            Some(dir) => dir,
+            None => current_dir().context(error::IoSnafu)?,
+        };
+        let path = if let Some(path) = state_dir {
+            path
         } else {
             project_dir.join(DEFAULT_PATH)
         };
@@ -194,6 +241,7 @@ impl Context {
             farms: Arc::new(DashMap::new()),
             transforms: Arc::new(DashMap::new()),
             cancellation,
+            resolved_lock: Arc::default(),
         };
         ctx.apply_storage_policy();
         Ok(ctx.clone())
@@ -227,8 +275,27 @@ impl Context {
     /// Loads the project from the current directory, resolving dependencies
     /// and registering all components.
     pub async fn load_project(&self, error_on_lock: bool) -> ContextResult<()> {
-        Project::load(&self.project_dir, self, error_on_lock).await?;
+        self.load_project_with(ProjectOptions {
+            mode: error_on_lock.into(),
+            store: None,
+        })
+        .await
+    }
+
+    /// Like [`Context::load_project`], with explicit lock options.
+    pub async fn load_project_with(&self, opts: ProjectOptions) -> ContextResult<()> {
+        Project::load_with(&self.project_dir, self, opts).await?;
         Ok(())
+    }
+
+    /// Returns a clone of the lock produced by the last project build,
+    /// whether it was reused or freshly resolved.
+    pub fn resolved_lock(&self) -> Option<Lock> {
+        self.resolved_lock.lock().clone()
+    }
+
+    pub(crate) fn set_resolved_lock(&self, lock: Lock) {
+        *self.resolved_lock.lock() = Some(lock);
     }
 
     /// Returns the registry you can add new implementations to
